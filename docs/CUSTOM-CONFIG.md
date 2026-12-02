@@ -112,7 +112,7 @@ instances:
 
 ## 示例一：Sing-box 主备 DNS
 
-将以下内容保存为 `/etc/xboard-node/custom-singbox.json`，适用于当前嵌入的 Sing-box 1.14.4：
+将以下内容保存为 `/etc/xboard-node/custom-singbox.json`，适用于当前嵌入的 Sing-box 1.14.7：
 
 ```json
 {

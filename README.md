@@ -2,12 +2,12 @@
 
 基于 [Xboard-Node](https://github.com/cedar2025/Xboard-Node) 的双内核节点后端，支持 Xboard 面板的机器模式、单节点模式，以及无面板独立运行。
 
-| 内核 | 当前版本 |
+| 内核 | 当前源码内置版本 |
 | --- | --- |
-| sing-box | 1.14.4（含 Xboard 兼容补丁） |
+| sing-box | 1.14.7（含 Xboard 兼容补丁） |
 | Xray-core | 26.11.9（含 Xboard 兼容补丁） |
 
-当前版本为 **v2.4.2**，配套 Xboard-u v2.4.2。接入未提供批次流量上报的面板时，新节点仍可使用旧协议。
+节点与 Xboard-u 面板协商使用批次流量上报，接入未提供该功能的面板时仍可使用旧协议。已安装节点可运行 `xboard-node -v` 查看实际内置的内核版本。
 
 两套内核已嵌入程序，无需另装内核。[变更记录](CHANGELOG.md)
 
@@ -39,6 +39,17 @@ curl -fsSL https://github.com/Toto0912/xboard-node-u/releases/latest/download/in
 
 ```sh
 apk add --no-cache curl ca-certificates && curl -fsSL https://github.com/Toto0912/xboard-node-u/releases/latest/download/install-alpine.sh -o /tmp/install-alpine.sh && sh /tmp/install-alpine.sh --interactive
+```
+
+## 从源码构建
+
+在 Git 检出目录中运行 `make build`，它会下载固定版本的内核、校验提交并应用补丁。
+
+使用发行附件 `source-with-kernels.tar.gz` 时，请先用同版 `SHA256SUMS.txt` 核对归档。此包已包含打好补丁的内核。解压后在含 `Makefile` 的目录执行以下命令，即可使用正式构建标签生成本机架构的节点和 `xbctl`。首次构建仍需下载其他 Go 模块。
+
+```sh
+make build-prepared
+./xboard-node -v
 ```
 
 ## 配置示例

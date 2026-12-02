@@ -108,6 +108,13 @@ jobs:
           tar --exclude='.git' --exclude='./dist' -czf dist/source-with-kernels.tar.gz .
           cd dist
           sha256sum xboard-node-linux-* xbctl-linux-* install.sh install-alpine.sh LICENSE THIRD_PARTY_NOTICES.md licenses.tar.gz source-with-kernels.tar.gz > SHA256SUMS.txt
+      - name: Build from the packaged source outside the checkout
+        run: |
+          src=$(mktemp -d "$RUNNER_TEMP/node-source.XXXXXX")
+          tar -xzf dist/source-with-kernels.tar.gz -C "$src"
+          make -C "$src" build-prepared
+          "$src/xboard-node" -v
+          test -x "$src/xbctl"
       - name: Select release notes
         id: notes
         env:

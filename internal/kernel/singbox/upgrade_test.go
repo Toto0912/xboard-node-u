@@ -144,7 +144,7 @@ func TestUpgradeLiveUsers(t *testing.T) {
 			roundTrip := func(c net.Conn, wantSuccess bool) {
 				t.Helper()
 				c.SetDeadline(time.Now().Add(2 * time.Second))
-				payload := []byte("sing-box-1.14.4-upgrade")
+				payload := []byte("sing-box-upgrade")
 				_, err := c.Write(payload)
 				response := make([]byte, len(payload))
 				if err == nil {

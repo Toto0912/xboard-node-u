@@ -79,8 +79,8 @@ func prepare(dep dependency) error {
 
 func main() {
 	for _, dep := range []dependency{
-		{"sing-vmess", "a0c58542bd9d99b00ea0c3cfacce6f03cf8a4017", "sing-vmess-user-snapshot.patch", "service.go"},
-		{"sing-quic", "7e0a5869a5f49ed0a685143345dfda0448bbc708", "sing-quic-tuic-users.patch", "tuic/service.go"},
+		{"sing-vmess", "f97239c0f17eb5f86b032be7631c423fd543227b", "sing-vmess-user-snapshot.patch", "service.go"},
+		{"sing-quic", "ffca1ff8aeb0dd69d056e7dafd71dd6f1948bc02", "sing-quic-tuic-users.patch", "tuic/service.go"},
 	} {
 		if err := prepare(dep); err != nil {
 			fmt.Fprintln(os.Stderr, err)

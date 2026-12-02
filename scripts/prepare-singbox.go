@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-const upstream = "c005f35300ce76427dc285481ec5695f5b179cd2"
+const upstream = "36c518d82febfc36a2ce65ab5557ab14948e9afa"
 
 func git(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
@@ -23,7 +23,7 @@ func git(dir string, args ...string) (string, error) {
 }
 
 func prepare() error {
-	patch, err := filepath.Abs("patches/sing-box-1.14.4.patch")
+	patch, err := filepath.Abs("patches/sing-box-1.14.7.patch")
 	if err != nil {
 		return err
 	}
@@ -35,7 +35,7 @@ func prepare() error {
 		if err := os.MkdirAll("third_party", 0755); err != nil {
 			return err
 		}
-		if _, err := git(".", "clone", "--depth", "1", "--branch", "v1.14.4", "https://github.com/SagerNet/sing-box.git", dir); err != nil {
+		if _, err := git(".", "clone", "--depth", "1", "--branch", "v1.14.7", "https://github.com/SagerNet/sing-box.git", dir); err != nil {
 			return err
 		}
 	}
@@ -68,5 +68,5 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	fmt.Println("sing-box v1.14.4 + Xboard compatibility patch ready")
+	fmt.Println("sing-box v1.14.7 + Xboard compatibility patch ready")
 }

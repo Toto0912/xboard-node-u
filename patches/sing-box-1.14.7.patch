@@ -1,5 +1,5 @@
 diff --git a/adapter/inbound.go b/adapter/inbound.go
-index 3027f1eb..06f6f6cb 100644
+index e611ed5..3097a92 100644
 --- a/adapter/inbound.go
 +++ b/adapter/inbound.go
 @@ -22,6 +22,16 @@ type Inbound interface {
@@ -20,7 +20,7 @@ index 3027f1eb..06f6f6cb 100644
  	Inbound
  	ConnectionHandler
 diff --git a/constant/proxy.go b/constant/proxy.go
-index d42e5d92..a013a372 100644
+index d42e5d9..a013a37 100644
 --- a/constant/proxy.go
 +++ b/constant/proxy.go
 @@ -1,5 +1,7 @@
@@ -41,16 +41,16 @@ index d42e5d92..a013a372 100644
  		return "AnyTLS"
  	case TypeOpenConnect:
 diff --git a/constant/version.go b/constant/version.go
-index 5a816a73..29a7fcca 100644
+index 5a816a7..ed9e76a 100644
 --- a/constant/version.go
 +++ b/constant/version.go
 @@ -1,3 +1,3 @@
  package constant
  
 -var Version = "unknown"
-+var Version = "1.14.4-xboard.1"
++var Version = "1.14.7-xboard.1"
 diff --git a/go.mod b/go.mod
-index 8d74d59a..721d3fda 100644
+index aef61f9..6ff6271 100644
 --- a/go.mod
 +++ b/go.mod
 @@ -102,6 +102,7 @@ require (
@@ -62,7 +62,7 @@ index 8d74d59a..721d3fda 100644
  	github.com/fsnotify/fsnotify v1.9.0 // indirect
  	github.com/fxamacker/cbor/v2 v2.9.0 // indirect
 diff --git a/include/registry.go b/include/registry.go
-index 9bb9220c..4d6172a7 100644
+index 9bb9220..4d6172a 100644
 --- a/include/registry.go
 +++ b/include/registry.go
 @@ -25,6 +25,7 @@ import (
@@ -91,7 +91,7 @@ index 9bb9220c..4d6172a7 100644
  	registerStubForRemovedOutbounds(registry)
 diff --git a/option/mieru.go b/option/mieru.go
 new file mode 100644
-index 00000000..a9ca4d11
+index 0000000..a9ca4d1
 --- /dev/null
 +++ b/option/mieru.go
 @@ -0,0 +1,26 @@
@@ -123,7 +123,7 @@ index 00000000..a9ca4d11
 +}
 diff --git a/protocol/anytls/user.go b/protocol/anytls/user.go
 new file mode 100644
-index 00000000..67d10e8b
+index 0000000..67d10e8
 --- /dev/null
 +++ b/protocol/anytls/user.go
 @@ -0,0 +1,14 @@
@@ -142,18 +142,18 @@ index 00000000..67d10e8b
 +	return nil
 +}
 diff --git a/protocol/http/inbound.go b/protocol/http/inbound.go
-index 6e0c3ebd..861365a3 100644
+index 5d1c6e5..e00ce82 100644
 --- a/protocol/http/inbound.go
 +++ b/protocol/http/inbound.go
-@@ -4,6 +4,7 @@ import (
- 	std_bufio "bufio"
+@@ -3,6 +3,7 @@ package http
+ import (
  	"context"
  	"net"
 +	"sync/atomic"
  
  	"github.com/sagernet/sing-box/adapter"
  	"github.com/sagernet/sing-box/adapter/inbound"
-@@ -31,16 +32,15 @@ type Inbound struct {
+@@ -30,16 +31,15 @@ type Inbound struct {
  	router        adapter.ConnectionRouterEx
  	logger        log.ContextLogger
  	listener      *listener.Listener
@@ -174,7 +174,7 @@ index 6e0c3ebd..861365a3 100644
  	}
  	if options.TLS != nil {
  		tlsConfig, err := tls.NewServerWithOptions(tls.ServerOptions{
-@@ -63,6 +63,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+@@ -62,6 +62,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
  		SetSystemProxy:    options.SetSystemProxy,
  		SystemProxySOCKS:  false,
  	})
@@ -182,18 +182,18 @@ index 6e0c3ebd..861365a3 100644
  	return inbound, nil
  }
  
-@@ -95,7 +96,7 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
+@@ -94,7 +95,7 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
  		}
  		conn = tlsConn
  	}
--	err := http.HandleConnectionEx(ctx, conn, std_bufio.NewReader(conn), h.authenticator, adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection), metadata.Source, onClose)
-+	err := http.HandleConnectionEx(ctx, conn, std_bufio.NewReader(conn), h.authenticator.Load(), adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection), metadata.Source, onClose)
+-	err := http.HandleConnectionEx(ctx, conn, http.NewReader(conn), h.authenticator, adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection), metadata.Source, onClose)
++	err := http.HandleConnectionEx(ctx, conn, http.NewReader(conn), h.authenticator.Load(), adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection), metadata.Source, onClose)
  	if err != nil {
- 		N.CloseOnHandshakeFailure(conn, onClose, err)
- 		h.logger.ErrorContext(ctx, E.Cause(err, "process connection from ", metadata.Source))
+ 		conn.Close()
+ 		if onClose != nil {
 diff --git a/protocol/http/user.go b/protocol/http/user.go
 new file mode 100644
-index 00000000..ece5afd0
+index 0000000..ece5afd
 --- /dev/null
 +++ b/protocol/http/user.go
 @@ -0,0 +1,14 @@
@@ -212,7 +212,7 @@ index 00000000..ece5afd0
 +	return nil
 +}
 diff --git a/protocol/hysteria2/inbound.go b/protocol/hysteria2/inbound.go
-index 8fd73329..3c1982cc 100644
+index 8fd7332..5e5c8ef 100644
 --- a/protocol/hysteria2/inbound.go
 +++ b/protocol/hysteria2/inbound.go
 @@ -41,7 +41,7 @@ type Inbound struct {
@@ -224,6 +224,24 @@ index 8fd73329..3c1982cc 100644
  	userNameList []string
  }
  
+@@ -99,14 +99,14 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 			}
+ 		case C.Hysterai2MasqueradeTypeString:
+ 			masqueradeHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+-				if options.Masquerade.StringOptions.StatusCode != 0 {
+-					w.WriteHeader(options.Masquerade.StringOptions.StatusCode)
+-				}
+ 				for key, values := range options.Masquerade.StringOptions.Headers {
+ 					for _, value := range values {
+ 						w.Header().Add(key, value)
+ 					}
+ 				}
++				if options.Masquerade.StringOptions.StatusCode != 0 {
++					w.WriteHeader(options.Masquerade.StringOptions.StatusCode)
++				}
+ 				w.Write([]byte(options.Masquerade.StringOptions.Content))
+ 			})
+ 		default:
 @@ -180,7 +180,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
  			}
  		}
@@ -272,7 +290,7 @@ index 8fd73329..3c1982cc 100644
  	} else {
 diff --git a/protocol/hysteria2/user.go b/protocol/hysteria2/user.go
 new file mode 100644
-index 00000000..f4d7d2ba
+index 0000000..f4d7d2b
 --- /dev/null
 +++ b/protocol/hysteria2/user.go
 @@ -0,0 +1,19 @@
@@ -297,7 +315,7 @@ index 00000000..f4d7d2ba
 +}
 diff --git a/protocol/mieru/inbound.go b/protocol/mieru/inbound.go
 new file mode 100644
-index 00000000..ef1a2b8d
+index 0000000..ef1a2b8
 --- /dev/null
 +++ b/protocol/mieru/inbound.go
 @@ -0,0 +1,371 @@
@@ -674,7 +692,7 @@ index 00000000..ef1a2b8d
 +}
 diff --git a/protocol/mieru/outbound.go b/protocol/mieru/outbound.go
 new file mode 100644
-index 00000000..a8a79797
+index 0000000..a8a7979
 --- /dev/null
 +++ b/protocol/mieru/outbound.go
 @@ -0,0 +1,283 @@
@@ -962,7 +980,7 @@ index 00000000..a8a79797
 +	return begin, end, err
 +}
 diff --git a/protocol/naive/inbound.go b/protocol/naive/inbound.go
-index d19cc642..4e105ac8 100644
+index d19cc64..4e105ac 100644
 --- a/protocol/naive/inbound.go
 +++ b/protocol/naive/inbound.go
 @@ -6,6 +6,7 @@ import (
@@ -1009,7 +1027,7 @@ index d19cc642..4e105ac8 100644
  		rejectHTTP(writer, http.StatusProxyAuthRequired)
 diff --git a/protocol/naive/user.go b/protocol/naive/user.go
 new file mode 100644
-index 00000000..8a4b83e2
+index 0000000..8a4b83e
 --- /dev/null
 +++ b/protocol/naive/user.go
 @@ -0,0 +1,14 @@
@@ -1027,96 +1045,9 @@ index 00000000..8a4b83e2
 +	n.authenticator.Store(next)
 +	return nil
 +}
-diff --git a/protocol/shadowsocks/inbound_multi.go b/protocol/shadowsocks/inbound_multi.go
-index 8742e417..cf09aa64 100644
---- a/protocol/shadowsocks/inbound_multi.go
-+++ b/protocol/shadowsocks/inbound_multi.go
-@@ -40,7 +40,7 @@ type MultiInbound struct {
- 	router      adapter.ConnectionRouterEx
- 	logger      logger.ContextLogger
- 	listener    *listener.Listener
--	service     shadowsocks.MultiService[int]
-+	service     shadowsocks.MultiService[string]
- 	usersAccess sync.RWMutex
- 	users       []option.ShadowsocksUser
- 	tracker     adapter.SSMTracker
-@@ -64,9 +64,9 @@ func newMultiInbound(ctx context.Context, router adapter.Router, logger log.Cont
- 	} else {
- 		udpTimeout = C.UDPTimeout
- 	}
--	var service shadowsocks.MultiService[int]
-+	var service shadowsocks.MultiService[string]
- 	if common.Contains(shadowaead_2022.List, options.Method) {
--		service, err = shadowaead_2022.NewMultiServiceWithPassword[int](
-+		service, err = shadowaead_2022.NewMultiServiceWithPassword[string](
- 			options.Method,
- 			options.Password,
- 			int64(udpTimeout.Seconds()),
-@@ -74,7 +74,7 @@ func newMultiInbound(ctx context.Context, router adapter.Router, logger log.Cont
- 			ntp.TimeFuncFromContext(ctx),
- 		)
- 	} else if common.Contains(shadowaead.List, options.Method) {
--		service, err = shadowaead.NewMultiService[int](
-+		service, err = shadowaead.NewMultiService[string](
- 			options.Method,
- 			int64(udpTimeout.Seconds()),
- 			adapter.NewLegacyUpstreamHandler(adapter.InboundContext{}, inbound.newConnection, inbound.newPacketConnection, inbound),
-@@ -86,8 +86,11 @@ func newMultiInbound(ctx context.Context, router adapter.Router, logger log.Cont
- 		return nil, err
- 	}
- 	if len(options.Users) > 0 {
--		err = service.UpdateUsersWithPasswords(common.MapIndexed(options.Users, func(index int, user option.ShadowsocksUser) int {
--			return index
-+		err = service.UpdateUsersWithPasswords(common.MapIndexed(options.Users, func(index int, user option.ShadowsocksUser) string {
-+			if user.Name != "" {
-+				return user.Name
-+			}
-+			return F.ToString(index)
- 		}), common.Map(options.Users, func(user option.ShadowsocksUser) string {
- 			return user.Password
- 		}))
-@@ -128,9 +131,7 @@ func (h *MultiInbound) SetTracker(tracker adapter.SSMTracker) {
- func (h *MultiInbound) UpdateUsers(users []string, uPSKs []string) error {
- 	h.usersAccess.Lock()
- 	defer h.usersAccess.Unlock()
--	err := h.service.UpdateUsersWithPasswords(common.MapIndexed(users, func(index int, user string) int {
--		return index
--	}), uPSKs)
-+	err := h.service.UpdateUsersWithPasswords(users, uPSKs)
- 	if err != nil {
- 		return err
- 	}
-@@ -173,11 +174,11 @@ func (h *MultiInbound) NewPacket(buffer *buf.Buffer, source M.Socksaddr) {
- }
- 
- func (h *MultiInbound) newConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {
--	userIndex, loaded := auth.UserFromContext[int](ctx)
-+	userIndex, loaded := auth.UserFromContext[string](ctx)
- 	if !loaded {
- 		return os.ErrInvalid
- 	}
--	user := h.userName(userIndex)
-+	user := userIndex
- 	if user == "" {
- 		user = F.ToString(userIndex)
- 	} else {
-@@ -196,11 +197,11 @@ func (h *MultiInbound) newConnection(ctx context.Context, conn net.Conn, metadat
- }
- 
- func (h *MultiInbound) newPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext) error {
--	userIndex, loaded := auth.UserFromContext[int](ctx)
-+	userIndex, loaded := auth.UserFromContext[string](ctx)
- 	if !loaded {
- 		return os.ErrInvalid
- 	}
--	user := h.userName(userIndex)
-+	user := userIndex
- 	if user == "" {
- 		user = F.ToString(userIndex)
- 	} else {
 diff --git a/protocol/shadowsocks/user.go b/protocol/shadowsocks/user.go
 new file mode 100644
-index 00000000..1e132e73
+index 0000000..1e132e7
 --- /dev/null
 +++ b/protocol/shadowsocks/user.go
 @@ -0,0 +1,10 @@
@@ -1131,7 +1062,7 @@ index 00000000..1e132e73
 +	return h.UpdateUsers(common.Map(users, func(u option.ShadowsocksUser) string { return u.Name }), common.Map(users, func(u option.ShadowsocksUser) string { return u.Password }))
 +}
 diff --git a/protocol/socks/inbound.go b/protocol/socks/inbound.go
-index b37fa9c9..1190ceb1 100644
+index b37fa9c..1190ceb 100644
 --- a/protocol/socks/inbound.go
 +++ b/protocol/socks/inbound.go
 @@ -4,6 +4,7 @@ import (
@@ -1186,7 +1117,7 @@ index b37fa9c9..1190ceb1 100644
  		if E.IsClosedOrCanceled(err) {
 diff --git a/protocol/socks/user.go b/protocol/socks/user.go
 new file mode 100644
-index 00000000..d7fb4c13
+index 0000000..d7fb4c1
 --- /dev/null
 +++ b/protocol/socks/user.go
 @@ -0,0 +1,14 @@
@@ -1205,7 +1136,7 @@ index 00000000..d7fb4c13
 +	return nil
 +}
 diff --git a/protocol/trojan/inbound.go b/protocol/trojan/inbound.go
-index 525dc87e..870e4b94 100644
+index b33c93d..a43e306 100644
 --- a/protocol/trojan/inbound.go
 +++ b/protocol/trojan/inbound.go
 @@ -34,7 +34,7 @@ type Inbound struct {
@@ -1265,7 +1196,7 @@ index 525dc87e..870e4b94 100644
  	} else {
 diff --git a/protocol/trojan/user.go b/protocol/trojan/user.go
 new file mode 100644
-index 00000000..6b7106e7
+index 0000000..6b7106e
 --- /dev/null
 +++ b/protocol/trojan/user.go
 @@ -0,0 +1,19 @@
@@ -1289,7 +1220,7 @@ index 00000000..6b7106e7
 +	}))
 +}
 diff --git a/protocol/tuic/inbound.go b/protocol/tuic/inbound.go
-index eec5bcb9..7eb2ce56 100644
+index eec5bcb..7eb2ce5 100644
 --- a/protocol/tuic/inbound.go
 +++ b/protocol/tuic/inbound.go
 @@ -34,7 +34,7 @@ type Inbound struct {
@@ -1359,7 +1290,7 @@ index eec5bcb9..7eb2ce56 100644
  	} else {
 diff --git a/protocol/tuic/user.go b/protocol/tuic/user.go
 new file mode 100644
-index 00000000..f2832696
+index 0000000..f283269
 --- /dev/null
 +++ b/protocol/tuic/user.go
 @@ -0,0 +1,30 @@
@@ -1394,7 +1325,7 @@ index 00000000..f2832696
 +	return nil
 +}
 diff --git a/protocol/vless/inbound.go b/protocol/vless/inbound.go
-index 80bb10f6..c27399a1 100644
+index 99c069c..2ecfb7e 100644
 --- a/protocol/vless/inbound.go
 +++ b/protocol/vless/inbound.go
 @@ -40,7 +40,7 @@ type Inbound struct {
@@ -1454,7 +1385,7 @@ index 80bb10f6..c27399a1 100644
  	} else {
 diff --git a/protocol/vless/user.go b/protocol/vless/user.go
 new file mode 100644
-index 00000000..6d24cf07
+index 0000000..6d24cf0
 --- /dev/null
 +++ b/protocol/vless/user.go
 @@ -0,0 +1,22 @@
@@ -1481,7 +1412,7 @@ index 00000000..6d24cf07
 +	return nil
 +}
 diff --git a/protocol/vmess/inbound.go b/protocol/vmess/inbound.go
-index 0b4f51cc..6a574c56 100644
+index 0b4f51c..6a574c5 100644
 --- a/protocol/vmess/inbound.go
 +++ b/protocol/vmess/inbound.go
 @@ -40,7 +40,7 @@ type Inbound struct {
@@ -1542,7 +1473,7 @@ index 0b4f51cc..6a574c56 100644
  	} else {
 diff --git a/protocol/vmess/user.go b/protocol/vmess/user.go
 new file mode 100644
-index 00000000..949853e9
+index 0000000..949853e
 --- /dev/null
 +++ b/protocol/vmess/user.go
 @@ -0,0 +1,21 @@
@@ -1567,44 +1498,30 @@ index 00000000..949853e9
 +		return it.AlterId
 +	}))
 +}
-diff --git a/dns/transport/local/local_resolved_linux.go b/dns/transport/local/local_resolved_linux.go
---- a/dns/transport/local/local_resolved_linux.go
-+++ b/dns/transport/local/local_resolved_linux.go
-@@ -136,7 +136,8 @@ func NewResolvedResolver(ctx context.Context, logger logger.ContextLogger) (Resol
- 	if interfaceMonitor == nil {
- 		return nil, os.ErrInvalid
+diff --git a/route/conn.go b/route/conn.go
+index 66bdcf0..88f56a9 100644
+--- a/route/conn.go
++++ b/route/conn.go
+@@ -437,10 +437,10 @@ func (m *ConnectionManager) packetConnectionCopy(ctx context.Context, source N.P
+ 			m.logger.DebugContext(ctx, "packet download closed: ", err)
+ 		}
  	}
--	systemBus, err := dbus.SystemBus()
-+	// Each resolver closes its connection independently; do not share the system bus connection.
-+	systemBus, err := dbus.ConnectSystemBus()
- 	if err != nil {
- 		return nil, err
+-	if !done.Swap(true) {
+-		if onClose != nil {
+-			onClose(err)
+-		}
++	// The first copy closes both endpoints to unblock its peer. Notify the
++	// session owner only after both copies have finished counting their bytes.
++	if done.Swap(true) && onClose != nil {
++		onClose(err)
  	}
-
-diff --git a/protocol/hysteria2/inbound.go b/protocol/hysteria2/inbound.go
---- a/protocol/hysteria2/inbound.go
-+++ b/protocol/hysteria2/inbound.go
-@@ -99,13 +99,13 @@
- 			}
- 		case C.Hysterai2MasqueradeTypeString:
- 			masqueradeHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
--				if options.Masquerade.StringOptions.StatusCode != 0 {
--					w.WriteHeader(options.Masquerade.StringOptions.StatusCode)
--				}
- 				for key, values := range options.Masquerade.StringOptions.Headers {
- 					for _, value := range values {
- 						w.Header().Add(key, value)
- 					}
-+				}
-+				if options.Masquerade.StringOptions.StatusCode != 0 {
-+					w.WriteHeader(options.Masquerade.StringOptions.StatusCode)
- 				}
- 				w.Write([]byte(options.Masquerade.StringOptions.Content))
- 			})
+ 	common.Close(source, destination)
+ }
 diff --git a/route/route.go b/route/route.go
+index 282543f..272c323 100644
 --- a/route/route.go
 +++ b/route/route.go
-@@ -162,6 +162,15 @@
+@@ -159,6 +159,15 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
  	metadata.RouteOutbound = selectedOutbound.Tag()
  	metadata.OutboundChain = chain
  	for _, tracker := range r.trackers {
@@ -1620,7 +1537,7 @@ diff --git a/route/route.go b/route/route.go
  		conn = tracker.RoutedConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
  	}
  	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
-@@ -328,6 +337,15 @@
+@@ -318,6 +327,15 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
  	metadata.RouteOutbound = selectedOutbound.Tag()
  	metadata.OutboundChain = chain
  	for _, tracker := range r.trackers {
@@ -1636,21 +1553,3 @@ diff --git a/route/route.go b/route/route.go
  		conn = tracker.RoutedPacketConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
  	}
  	if metadata.FakeIP {
-diff --git a/route/conn.go b/route/conn.go
---- a/route/conn.go
-+++ b/route/conn.go
-@@ -408,10 +408,10 @@
- 			m.logger.DebugContext(ctx, "packet download closed: ", err)
- 		}
- 	}
--	if !done.Swap(true) {
--		if onClose != nil {
--			onClose(err)
--		}
-+	// The first copy closes both endpoints to unblock its peer. Notify the
-+	// session owner only after both copies have finished counting their bytes.
-+	if done.Swap(true) && onClose != nil {
-+		onClose(err)
- 	}
- 	common.Close(source, destination)
- }

@@ -11,11 +11,12 @@ prepare:
 	go run ./scripts/prepare-xray
 	go run ./scripts/prepare-transports
 
-.PHONY: build clean test docker install build-linux build-linux-arm64 build-all
+.PHONY: build build-prepared clean test docker install build-linux build-linux-arm64 build-all
 
 # Build for current platform
 build: prepare
-	go build -ldflags "$(LDFLAGS)" -tags "with_quic with_utls with_wireguard with_clash_api" -o xboard-node ./cmd/xboard-node
+build build-prepared:
+	go build -ldflags "$(LDFLAGS)" -tags "$(BUILD_TAGS)" -o xboard-node ./cmd/xboard-node
 	go build -ldflags "$(LDFLAGS)" -o xbctl ./cmd/xbctl
 
 # Build for Linux amd64
