@@ -22,7 +22,7 @@ import (
 
 // Exercise both decode boundaries on a live VLESS listener. The old user
 // remains reachable during a network failure, then loses access on revocation.
-func verifyWireConfigProtection(t *testing.T, s *Service, nc *model.NodeSpec, a, b model.UserSpec, open func(string, string) net.Conn) {
+func verifyWireConfigProtection(t *testing.T, s *Service, nc *model.NodeSpec, a, b model.UserSpec, open func(string, string) net.Conn, dnsConflict bool) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -40,12 +40,31 @@ func verifyWireConfigProtection(t *testing.T, s *Service, nc *model.NodeSpec, a,
 	invalid := `{"protocol":"vless","cert_config":{"http_port":{"invalid":true}}}`
 	var phase, userRequests atomic.Int32
 	rest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/handshake") {
+			fmt.Fprint(w, "{}")
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/config") {
 			switch phase.Load() {
 			case 0:
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
+			case 3:
+				w.WriteHeader(http.StatusConflict)
+				return
+			case 4:
+				w.Header().Set("X-Xboard-Config-Error", "dns_resolve_unsupported")
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			case 5:
+				<-r.Context().Done()
+				return
 			case 1:
+				if dnsConflict {
+					w.Header().Set("X-Xboard-Config-Error", "dns_resolve_unsupported")
+					w.WriteHeader(http.StatusConflict)
+					return
+				}
 				w.Header().Set("ETag", "invalid")
 				fmt.Fprint(w, invalid)
 				return
@@ -87,10 +106,39 @@ func verifyWireConfigProtection(t *testing.T, s *Service, nc *model.NodeSpec, a,
 		t.Fatal("outage classified as a new configuration")
 	}
 	check(old, true)
+	var held, survivor net.Conn
+	if dnsConflict {
+		for _, code := range []int32{3, 4, 5} {
+			phase.Store(code)
+			attempt, stop := context.WithTimeout(ctx, 200*time.Millisecond)
+			snap, err := s.source.Poll(attempt)
+			stop()
+			if err == nil || errors.Is(err, panel.ErrIncompatibleConfig) || snap.ConfigPending || userRequests.Load() != 0 {
+				t.Fatalf("ordinary error %d triggered authoritative config handling: %v", code, err)
+			}
+		}
+		held = open(old.UUID, "127.0.0.1")
+		if held == nil {
+			t.Fatal("revocation fixture could not connect")
+		}
+		defer held.Close()
+		survivor = open(a.UUID, "127.0.0.1")
+		if survivor == nil {
+			t.Fatal("retained user could not connect")
+		}
+		defer survivor.Close()
+	}
 	phase.Store(1)
+	if dnsConflict {
+		cold := newService(s.cfg, nil)
+		cold.source = s.source
+		if err := cold.initialSetup(ctx); !errors.Is(err, panel.ErrIncompatibleConfig) || cold.kernel.IsRunning() || userRequests.Load() != 0 {
+			t.Fatalf("cold incompatible configuration: %v", err)
+		}
+	}
 	// Single-node REST must work without any WS message. The machine goes through
 	// the WS decoder first, independently of retrieval of the authoritative list.
-	if pc.MachineID != 0 {
+	if pc.MachineID != 0 && !dnsConflict {
 		events := make(chan panel.WSEvent, 1)
 		upgrader := websocket.Upgrader{}
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -139,6 +187,26 @@ func verifyWireConfigProtection(t *testing.T, s *Service, nc *model.NodeSpec, a,
 		}
 	}
 	pull()
+	if held != nil {
+		held.SetDeadline(time.Now().Add(time.Second))
+		held.Write([]byte("x"))
+		var buf [1]byte
+		if _, err := held.Read(buf[:]); err == nil {
+			t.Fatal("revoked active socket survived")
+		} else if e, ok := err.(net.Error); ok && e.Timeout() {
+			t.Fatal("revoked socket was not closed")
+		}
+		survivor.SetDeadline(time.Now().Add(time.Second))
+		if _, err := survivor.Write([]byte("s")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := survivor.Read(buf[:]); err != nil || buf[0] != 's' {
+			t.Fatalf("retained user lost original stream: %v", err)
+		}
+		if userRequests.Load() != 1 {
+			t.Fatalf("expected one REST user retrieval: %d", userRequests.Load())
+		}
+	}
 	if !s.configPending || len(s.lastUsers) != 1 || s.lastUsers[0].SpeedLimit != 1 || s.lastUsers[0].DeviceLimit != 1 {
 		t.Fatalf("restrictions after undecodable configuration: pending=%v users=%+v", s.configPending, s.lastUsers)
 	}

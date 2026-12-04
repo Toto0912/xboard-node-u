@@ -1,10 +1,12 @@
 package singbox
 
 import (
+	"cmp"
 	"encoding/base64"
 	"fmt"
 	"net"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -18,7 +20,20 @@ import (
 // M is a shorthand for building JSON-like maps
 type M = map[string]interface{}
 
+var (
+	sagerNetGeoIPRuleSetBaseURL   = "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/"
+	sagerNetGeoSiteRuleSetBaseURL = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/"
+)
+
 func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	custom, err := kernel.LoadCustomConfig(kcfg.CustomConfig)
+	if err != nil {
+		nlog.Core().Error("failed to load custom sing-box config", "error", err)
+	}
+	return buildWithCustom(kcfg, nc, users, tc, custom)
+}
+
+func buildWithCustom(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert, custom M) M {
 	var outbounds []M
 	tags := make(map[string]bool)
 
@@ -59,21 +74,24 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	}
 
 	// Merge panel routes and static config routes
-	cfg["route"] = buildRoutes(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute))
+	customRoute, _ := custom["route"].(M)
+	customTags := ruleSetTags(kernel.MergeAppendList(nil, customRoute["rule_set"]))
+	routeCfg := buildRoutes(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute), customTags)
+	cfg["route"] = routeCfg
 
-	// Automatically enable rule_set caching (cache_file) when panel routes
-	// reference geoip:/geosite: entries so that the downloaded .srs rule_set
-	// files survive across process restarts.
-	if kernel.NeedsGeoIP(nc.Routes) || kernel.NeedsGeoSite(nc.Routes) || kernel.NeedsGeoIPRules(nc.CustomRouteRules) || kernel.NeedsGeoSiteRules(nc.CustomRouteRules) {
-		cfg["experimental"] = M{
-			"cache_file": M{
-				"enabled": true,
-				"path":    filepath.Join(kcfg.ConfigDir, "cache.db"),
-			},
+	mergeCustomSingbox(cfg, custom)
+	// Use the per-node cache for remote rule sets. Purely local routing does
+	// not require writable storage or hold a database lock.
+	if _, explicit := custom["experimental"]; !explicit && kcfg.ConfigDir != "" {
+		route := cfg["route"].(M)
+		for _, set := range kernel.MergeAppendList(nil, route["rule_set"]) {
+			if set["type"] == "remote" {
+				cfg["experimental"] = M{"cache_file": M{"enabled": true, "path": filepath.Join(kcfg.ConfigDir, "cache.db")}}
+				break
+			}
 		}
 	}
-
-	mergeCustomSingbox(cfg, kcfg)
+	installPanelResolvers(cfg)
 	return cfg
 }
 
@@ -151,8 +169,91 @@ func mergeRouteList(a, b []map[string]any) []map[string]any {
 	return res
 }
 
-func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteRule, custom []map[string]any) M {
+type geoRuleSetEntry struct {
+	tag string
+	url string
+}
+
+type geoRuleSetCollector struct {
+	index      map[string]int
+	items      []geoRuleSetEntry
+	customTags map[string]bool
+}
+
+func newGeoRuleSetCollector() *geoRuleSetCollector {
+	return &geoRuleSetCollector{index: make(map[string]int)}
+}
+
+func (c *geoRuleSetCollector) add(tag, url string) {
+	if _, exists := c.index[tag]; exists {
+		return
+	}
+	c.index[tag] = len(c.items)
+	c.items = append(c.items, geoRuleSetEntry{tag: tag, url: url})
+}
+
+func (c *geoRuleSetCollector) build() []M {
+	if len(c.items) == 0 {
+		return nil
+	}
+	out := make([]M, 0, len(c.items))
+	for _, item := range c.items {
+		out = append(out, M{
+			"type":            "remote",
+			"tag":             item.tag,
+			"format":          "binary",
+			"url":             item.url,
+			"update_interval": "24h",
+		})
+	}
+	return out
+}
+
+func isValidGeoRuleSetName(name string) bool {
+	if name == "" || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") || strings.Contains(name, "..") {
+		return false
+	}
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= '0' && r <= '9':
+		case r == '_' || r == '!' || r == '@' || r == '.' || r == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func parseGeoRuleSet(item string) (tag, url string, isGeo, valid bool) {
+	trimmed := strings.TrimSpace(item)
+	lower := strings.ToLower(trimmed)
+	var kind, baseURL, rawName string
+	switch {
+	case strings.HasPrefix(lower, "geoip:"):
+		kind = "geoip"
+		baseURL = sagerNetGeoIPRuleSetBaseURL
+		rawName = trimmed[len("geoip:"):]
+	case strings.HasPrefix(lower, "geosite:"):
+		kind = "geosite"
+		baseURL = sagerNetGeoSiteRuleSetBaseURL
+		rawName = trimmed[len("geosite:"):]
+	default:
+		return "", "", false, false
+	}
+
+	name := strings.ToLower(strings.TrimSpace(rawName))
+	if !isValidGeoRuleSetName(name) {
+		return "", "", true, false
+	}
+	tag = kind + "-" + name
+	return tag, baseURL + tag + ".srs", true, true
+}
+
+func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteRule, custom []map[string]any, customTags map[string]bool) M {
 	var rules []M
+	collector := newGeoRuleSetCollector()
+	collector.customTags = customTags
 
 	// Structured custom routes now take the highest priority for panel-managed overrides.
 	for _, rule := range customRules {
@@ -193,24 +294,48 @@ func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteR
 	)
 
 	for _, pr := range panelRoutes {
-		rules = append(rules, compilePanelRouteRule(pr)...)
+		rules = append(rules, compilePanelRouteRule(pr, collector)...)
 	}
 
-	return M{
+	route := M{
 		"final": "direct",
 		"rules": rules,
 	}
+	if ruleSets := collector.build(); len(ruleSets) > 0 {
+		route["rule_set"] = ruleSets
+	}
+	return route
 }
 
-func compilePanelRouteRule(pr model.RouteRule) []M {
+func compilePanelRouteRule(pr model.RouteRule, collector *geoRuleSetCollector) []M {
 	if len(pr.Match) == 0 {
 		return nil
 	}
 
-	var domains, cidrs []string
+	var domains, cidrs, ruleSetTags []string
+	var matchPrivate bool
+	seenRuleSet := make(map[string]struct{})
 	for _, item := range pr.Match {
 		item = strings.TrimSpace(item)
 		if item == "" {
+			continue
+		}
+		if tag, url, isGeo, valid := parseGeoRuleSet(item); isGeo {
+			if !valid {
+				nlog.Core().Warn("ignoring invalid geo rule-set match", "match", item)
+				continue
+			}
+			if tag == "geoip-private" && (collector == nil || !collector.customTags[tag]) {
+				matchPrivate = true
+				continue
+			}
+			if collector != nil {
+				collector.add(tag, url)
+			}
+			if _, seen := seenRuleSet[tag]; !seen {
+				seenRuleSet[tag] = struct{}{}
+				ruleSetTags = append(ruleSetTags, tag)
+			}
 			continue
 		}
 		item = strings.TrimPrefix(item, "*.")
@@ -249,6 +374,21 @@ func compilePanelRouteRule(pr model.RouteRule) []M {
 			"ip_cidr":  copyStrings(cidrs),
 			"outbound": outbound,
 		})
+	}
+	if matchPrivate {
+		compiled = append(compiled, M{"ip_is_private": true, "outbound": outbound})
+	}
+	if len(ruleSetTags) > 0 {
+		compiled = append(compiled, M{
+			"rule_set": copyStrings(ruleSetTags),
+			"outbound": outbound,
+		})
+	}
+	if pr.Action == "resolve" {
+		for _, match := range compiled {
+			delete(match, "outbound")
+			match["xboard_resolver"] = pr.ActionValue
+		}
 	}
 	return compiled
 }
@@ -362,12 +502,7 @@ func copyStrings(src []string) []string {
 	return out
 }
 
-func mergeCustomSingbox(cfg M, kcfg config.KernelConfig) {
-	custom, err := kernel.LoadCustomConfig(kcfg.CustomConfig)
-	if err != nil {
-		nlog.Core().Error("failed to load custom sing-box config", "error", err)
-		return
-	}
+func mergeCustomSingbox(cfg, custom M) {
 	if custom == nil {
 		return
 	}
@@ -375,6 +510,10 @@ func mergeCustomSingbox(cfg M, kcfg config.KernelConfig) {
 	// dns — custom replaces
 	if v, ok := custom["dns"]; ok {
 		cfg["dns"] = v
+	}
+
+	if v, ok := custom["http_clients"]; ok {
+		cfg["http_clients"] = v
 	}
 
 	// experimental — custom replaces
@@ -422,12 +561,13 @@ func mergeCustomSingboxRoute(cfg M, customRoute map[string]any) {
 		}
 	}
 
-	// rule_set — custom rule_sets appended
+	// rule_set — custom rule_sets appended (replacing any auto-generated entry with the same tag)
 	if v, ok := customRoute["rule_set"]; ok {
+		customSets := kernel.MergeAppendList(nil, v)
 		if existing, ok := route["rule_set"].([]M); ok {
-			route["rule_set"] = kernel.MergeAppendList(existing, v)
+			route["rule_set"] = mergeRuleSets(existing, customSets)
 		} else {
-			route["rule_set"] = kernel.MergeAppendList(nil, v)
+			route["rule_set"] = customSets
 		}
 	}
 
@@ -440,7 +580,46 @@ func mergeCustomSingboxRoute(cfg M, customRoute map[string]any) {
 	}
 }
 
+func ruleSetTags(sets []M) map[string]bool {
+	tags := make(map[string]bool)
+	for _, item := range sets {
+		switch v := item["tag"].(type) {
+		case string:
+			tags[v] = true
+		case []any:
+			for _, value := range v {
+				if tag, ok := value.(string); ok {
+					tags[tag] = true
+				}
+			}
+		case []string:
+			for _, tag := range v {
+				tags[tag] = true
+			}
+		}
+	}
+	return tags
+}
+
+func mergeRuleSets(existing, custom []M) []M {
+	overridden := ruleSetTags(custom)
+	out := make([]M, 0, len(existing)+len(custom))
+	for _, set := range existing {
+		tag, _ := set["tag"].(string)
+		if !overridden[tag] {
+			out = append(out, set)
+		}
+	}
+	return append(out, custom...)
+}
+
 func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	// Account order is not part of the inbound configuration.
+	byID := func(a, b model.UserSpec) int { return cmp.Compare(a.ID, b.ID) }
+	if !slices.IsSortedFunc(users, byID) {
+		users = slices.Clone(users)
+		slices.SortFunc(users, byID)
+	}
 	base := M{
 		"tag":         nc.Protocol + "-in",
 		"listen":      "::",

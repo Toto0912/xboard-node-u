@@ -498,6 +498,69 @@ func TestXrayVLESSUUIDChangeKeepsOtherUserConnectionAlive(t *testing.T) {
 		t.Fatalf("user2 new echo = %q, want %q", gotNew, msgNew)
 	}
 
+	// Replaying a roster and changing limits must preserve the current stream.
+	target := []model.UserSpec{{ID: 1, UUID: uuid1}, {ID: 2, UUID: uuid2New}}
+	for _, change := range []string{"replay", "speed", "device"} {
+		switch change {
+		case "speed":
+			target[1].SpeedLimit = 3
+		case "device":
+			target[1].DeviceLimit = 2
+		}
+		if _, _, err := x.UpdateUsers(target); err != nil {
+			t.Fatal(err)
+		}
+		ping := []byte(change)
+		if _, err := connNew.Write(ping); err != nil {
+			t.Fatal(err)
+		}
+		reply := make([]byte, len(ping))
+		if _, err := io.ReadFull(connNew, reply); err != nil || !bytes.Equal(reply, ping) {
+			t.Fatalf("%s interrupted confirmed session: %v", change, err)
+		}
+	}
+	// A second rotation through the direct add entry must also retire the prior stream.
+	next := target[1]
+	next.UUID = "44444444-4444-4444-8444-444444444444"
+	if _, err := x.AddUsers([]model.UserSpec{next}); err != nil {
+		t.Fatal(err)
+	}
+	connNew.SetReadDeadline(time.Now().Add(time.Second))
+	var one [1]byte
+	if _, err := connNew.Read(one[:]); err == nil {
+		t.Fatal("second rotation kept first replacement alive")
+	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatal("old stream did not close")
+	}
+	if x.instance != instBefore {
+		t.Fatal("second rotation replaced instance")
+	}
+	totals, _, _, err := x.GetUserTraffic(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", listenPort), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer after.Close()
+	after.SetDeadline(time.Now().Add(3 * time.Second))
+	payload := []byte("second rotation")
+	if _, err := after.Write(buildVLESSv0Handshake(t, next.UUID, echoPort, payload)); err != nil {
+		t.Fatal(err)
+	}
+	if err := readVLESSResponseHeader(t, after); err != nil {
+		t.Fatal(err)
+	}
+	echoed := make([]byte, len(payload))
+	if _, err := io.ReadFull(after, echoed); err != nil || !bytes.Equal(payload, echoed) {
+		t.Fatalf("replacement data: %v", err)
+	}
+	latest, _, _, err := x.GetUserTraffic(context.Background())
+	if err != nil || totals[2][0] == 0 || totals[2][1] == 0 || latest[2][0]-totals[2][0] != int64(len(payload)) || latest[2][1]-totals[2][1] != int64(len(payload)) || latest[1] != totals[1] {
+		t.Fatalf("accounting across rotation: %v -> %v, %v", totals, latest, err)
+	}
+
 	// Verify User 2's OLD UUID is rejected.
 	connOld, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", listenPort), 3*time.Second)
 	if err != nil {

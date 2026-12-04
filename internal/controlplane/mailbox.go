@@ -279,23 +279,12 @@ func cloneDeviceUsers(devices map[int][]string) map[int][]string {
 }
 
 func applyUserDelta(users *[]model.UserSpec, action string, delta []model.UserSpec) bool {
-	current := cloneUsers(*users)
-	index := make(map[int]int, len(current))
-	for i, user := range current {
-		index[user.ID] = i
-	}
-
+	var current []model.UserSpec
 	switch action {
 	case "add":
-		for _, user := range delta {
-			if idx, ok := index[user.ID]; ok {
-				current[idx] = user
-				continue
-			}
-			index[user.ID] = len(current)
-			current = append(current, user)
-		}
+		current, _ = model.MergeUserDelta(*users, delta)
 	case "remove":
+		current = cloneUsers(*users)
 		removeIDs := make(map[int]struct{}, len(delta))
 		for _, user := range delta {
 			removeIDs[user.ID] = struct{}{}

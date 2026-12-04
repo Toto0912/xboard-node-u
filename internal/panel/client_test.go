@@ -410,3 +410,22 @@ func TestStringOrArrayDecodeHook_String(t *testing.T) {
 		t.Errorf("got %q, want %q", cfg.PaddingScheme, want)
 	}
 }
+
+func TestDNSCapabilityOnConfigRequests(t *testing.T) {
+	headers := make(chan string, 4)
+	ts, c := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+		headers <- r.Header.Get("X-Xboard-DNS-Resolve")
+		w.WriteHeader(304)
+	})
+	defer ts.Close()
+	for _, kernel := range []string{"xray", "singbox", "xray"} {
+		c.SetDNSResolverSupport(kernel)
+		if _, err := c.GetConfig(); err != nil {
+			t.Fatal(err)
+		}
+		got := <-headers
+		if (got == "1") != (kernel == "singbox") {
+			t.Fatal(kernel, got)
+		}
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	inboundWorker "github.com/xtls/xray-core/app/proxyman/inbound"
 	"maps"
@@ -59,6 +60,8 @@ type Xray struct {
 	resourceCtx context.Context
 	cfg         config.KernelConfig
 	lifecycleMu sync.Mutex
+	// A partial native update requires a full roster before another grant.
+	nativeUsersDirty bool // protected by lifecycleMu
 
 	// mu protects instance, limitDispatcher, users, protocol, inboundTag,
 	// lastKernelHash, and cumTraffic. Never held during slow I/O.
@@ -125,6 +128,14 @@ func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 	// ── Phase 1: Build config (no shared state) ─────────────────────────
 	pbConfig, err := parseConfig(x.resourceCtx, x.cfg, nodeConfig, users, tls, false)
 	if err != nil {
+		// Native UUID parse errors echo the input. Report only the panel ID.
+		if nodeConfig.Protocol == "vless" {
+			for _, user := range users {
+				if _, parseErr := uuid.ParseString(user.UUID); parseErr != nil {
+					return fmt.Errorf("invalid VLESS credential for user %d", user.ID)
+				}
+			}
+		}
 		return err
 	}
 
@@ -142,6 +153,15 @@ func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 	if ld != nil {
 		ld.managedTag = nodeConfig.Protocol + "-in"
 		ld.userPolicy = &x.userPolicy
+		if nodeConfig.Protocol == "vless" || (nodeConfig.Protocol == "shadowsocks" && !strings.HasPrefix(nodeConfig.Cipher, "2022-")) {
+			um, err := instanceUserManager(inst, ld.managedTag)
+			if err != nil {
+				inst.Close()
+				return fmt.Errorf("read initial inbound accounts: %w", err)
+			}
+			ld.accounts = make(map[string]protocol.Account, len(users))
+			ld.publishAccounts(um.GetUsers(context.Background()))
+		}
 	}
 
 	// ── Phase 3: Start new (no lock, potentially slow) ──────────────────
@@ -154,7 +174,7 @@ func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 	x.installBandwidth(inst, users, lookup)
 	if err := startWithTimeout(inst, startTimeout); err != nil {
 		inst.Close()
-		if old != nil {
+		if old != nil && !x.nativeUsersDirty {
 			allowed := model.IntersectUsers(previousUsers, users)
 			if len(allowed) == 0 {
 				return err
@@ -177,6 +197,7 @@ func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 	x.protocol = nodeConfig.Protocol
 	x.inboundTag = nodeConfig.Protocol + "-in"
 	x.lastKernelHash = kernel.ComputeHash(nodeConfig, users)
+	x.nativeUsersDirty = false
 	x.running.Store(true)
 	x.mu.Unlock()
 
@@ -196,16 +217,15 @@ func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	x.lifecycleMu.Lock()
 	defer x.lifecycleMu.Unlock()
-	x.updateDispatcherLimits(users)
-	x.updateBandwidthLimits(users)
-
 	newHash := kernel.ComputeHash(nodeConfig, users)
 
 	x.mu.Lock()
-	same := x.lastKernelHash == newHash && tlsEqual(x.tls, tls)
+	same := !x.nativeUsersDirty && x.lastKernelHash == newHash && tlsEqual(x.tls, tls)
 	if same {
 		x.users = users
 		x.mu.Unlock()
+		x.updateDispatcherLimits(users)
+		x.updateBandwidthLimits(users)
 		nlog.Core().Debug("xray: limits updated, kernel configuration unchanged")
 		return nil
 	}
@@ -332,86 +352,19 @@ func (x *Xray) ClearGlobalDevices() {}
 func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 	x.lifecycleMu.Lock()
 	defer x.lifecycleMu.Unlock()
+	if x.nativeUsersDirty {
+		return 0, kernel.ErrRosterReconciliation
+	}
 	x.mu.Lock()
 	if x.instance == nil {
 		x.mu.Unlock()
 		return 0, fmt.Errorf("not running")
 	}
 
-	// Merge: overwrite existing users' properties, collect truly new ones.
-	userMap := make(map[int]model.UserSpec, len(x.users))
-	for _, u := range x.users {
-		userMap[u.ID] = u
-	}
-	var toAdd []model.UserSpec
-	for _, u := range users {
-		if _, exists := userMap[u.ID]; !exists {
-			toAdd = append(toAdd, u)
-		}
-		userMap[u.ID] = u // always overwrite properties
-	}
-	merged := make([]model.UserSpec, 0, len(userMap))
-	for _, u := range userMap {
-		merged = append(merged, u)
-	}
-
-	if len(toAdd) == 0 {
-		// No new kernel users, but properties (limits) may have changed.
-		x.users = merged
-		x.lastKernelHash = kernel.ComputeHash(x.nodeConfig, merged)
-		x.mu.Unlock()
-		x.updateDispatcherLimits(merged)
-		x.updateBandwidthLimits(merged)
-		return 0, nil
-	}
-
-	um, err := x.getUserManager()
-	if err != nil {
-		// Protocol doesn't support UserManager → full restart
-		nc, t := x.nodeConfig, x.tls
-		x.mu.Unlock()
-		nlog.Core().Debug("xray: AddUsers fallback to restart", "reason", err)
-		if err := x.startLocked(nc, merged, t); err != nil {
-			return 0, err
-		}
-		return len(toAdd), nil
-	}
-
-	proto := x.protocol
-	nc := x.nodeConfig
+	merged, _ := model.MergeUserDelta(x.users, users)
 	x.mu.Unlock()
-
-	ctx := context.Background()
-	added := 0
-	var errs []string
-	for _, u := range toAdd {
-		mu, err := toMemoryUser(proto, nc, u)
-		if err != nil {
-			nlog.Core().Warn("xray: skip user, cannot build account", "user", u.ID, "error", err)
-			errs = append(errs, fmt.Sprintf("user %d: %v", u.ID, err))
-			continue
-		}
-		if err := um.AddUser(ctx, mu); err != nil {
-			nlog.Core().Warn("xray: AddUser failed", "user", u.ID, "error", err)
-			errs = append(errs, fmt.Sprintf("user %d: %v", u.ID, err))
-			continue
-		}
-		added++
-	}
-	if len(errs) > 0 {
-		return added, fmt.Errorf("xray add users failed: %s", strings.Join(errs, "; "))
-	}
-
-	// Update bookkeeping with full merged list (new users + updated properties).
-	x.mu.Lock()
-	x.users = merged
-	x.lastKernelHash = kernel.ComputeHash(x.nodeConfig, merged)
-	x.mu.Unlock()
-	x.updateDispatcherLimits(merged)
-	x.updateBandwidthLimits(merged)
-
-	nlog.Core().Info("xray: users added via UserManager", "added", added, "total", len(merged))
-	return added, nil
+	added, _, err := x.updateUsersLocked(merged)
+	return added, err
 }
 
 // RemoveUsers removes users from the running kernel via xray's UserManager API.
@@ -419,6 +372,9 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 	x.lifecycleMu.Lock()
 	defer x.lifecycleMu.Unlock()
+	if x.nativeUsersDirty {
+		return 0, kernel.ErrRosterReconciliation
+	}
 	x.mu.Lock()
 	if x.instance == nil {
 		x.mu.Unlock()
@@ -460,6 +416,9 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 	}
 	x.mu.Unlock()
 
+	if err := x.retireAccounts(users); err != nil {
+		return 0, x.incompleteUserUpdate(fmt.Errorf("retire users: %w", err))
+	}
 	ctx := context.Background()
 	actualRemoved := 0
 	var errs []string
@@ -477,7 +436,7 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 		actualRemoved++
 	}
 	if len(errs) > 0 {
-		return actualRemoved, fmt.Errorf("xray remove users failed: %s", strings.Join(errs, "; "))
+		return actualRemoved, x.incompleteUserUpdate(fmt.Errorf("xray remove users failed: %s", strings.Join(errs, "; ")))
 	}
 
 	x.mu.Lock()
@@ -497,10 +456,23 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err error) {
 	x.lifecycleMu.Lock()
 	defer x.lifecycleMu.Unlock()
+	return x.updateUsersLocked(users)
+}
+
+func (x *Xray) updateUsersLocked(users []model.UserSpec) (added, removed int, err error) {
 	x.mu.Lock()
 	if x.instance == nil {
 		x.mu.Unlock()
 		return 0, 0, fmt.Errorf("not running")
+	}
+	if x.nativeUsersDirty {
+		nc, tls := x.nodeConfig, x.tls
+		x.mu.Unlock()
+		if len(users) == 0 {
+			x.stopLocked()
+			return 0, 0, nil
+		}
+		return 0, 0, x.startLocked(nc, users, tls)
 	}
 	toAdd, toRemove := kernel.UserDiff(x.users, users)
 	added, removed = len(toAdd), len(toRemove)
@@ -531,35 +503,16 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 	nc := x.nodeConfig
 	x.mu.Unlock()
 
-	ctx := context.Background()
-	var errs []string
-
-	// Remove first, then add (order matters for UUID changes on same ID)
-	for _, u := range toRemove {
-		email := userEmail(u.ID)
-		if err := um.RemoveUser(ctx, email); err != nil {
-			if isXrayUserNotFoundErr(err) {
-				nlog.Core().Debug("xray: RemoveUser skipped in UpdateUsers", "user", u.ID, "error", err)
-				continue
-			}
-			nlog.Core().Warn("xray: RemoveUser failed in UpdateUsers", "user", u.ID, "error", err)
-			errs = append(errs, fmt.Sprintf("remove user %d: %v", u.ID, err))
-		}
-	}
+	prepared := make([]*protocol.MemoryUser, 0, len(toAdd))
 	for _, u := range toAdd {
-		mu, err := toMemoryUser(proto, nc, u)
+		account, err := toMemoryUser(proto, nc, u)
 		if err != nil {
-			nlog.Core().Warn("xray: skip user in UpdateUsers", "user", u.ID, "error", err)
-			errs = append(errs, fmt.Sprintf("build user %d: %v", u.ID, err))
-			continue
+			return 0, 0, x.incompleteUserUpdate(errors.Join(fmt.Errorf("cannot prepare account for user %d", u.ID), x.retireAccounts(toRemove)))
 		}
-		if err := um.AddUser(ctx, mu); err != nil {
-			nlog.Core().Warn("xray: AddUser failed in UpdateUsers", "user", u.ID, "error", err)
-			errs = append(errs, fmt.Sprintf("add user %d: %v", u.ID, err))
-		}
+		prepared = append(prepared, account)
 	}
-	if len(errs) > 0 {
-		return 0, 0, fmt.Errorf("xray update users failed: %s", strings.Join(errs, "; "))
+	if err = x.replaceAccounts(um, toRemove, prepared); err != nil {
+		return 0, 0, x.incompleteUserUpdate(err)
 	}
 
 	x.mu.Lock()
@@ -571,6 +524,53 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 
 	nlog.Core().Info("xray: users updated via UserManager", "added", added, "removed", removed, "total", len(users))
 	return
+}
+
+// A failed drain leaves an existing session unaccounted for. Stop the
+// instance before reporting failure in that case.
+func (x *Xray) retireAccounts(users []model.UserSpec) error {
+	err := x.limitDispatcher.retireAccounts(users)
+	if err != nil {
+		x.stopLocked()
+	}
+	return err
+}
+
+func (x *Xray) incompleteUserUpdate(err error) error {
+	x.nativeUsersDirty = true
+	// Protocols without a credential gate cannot isolate a partial install.
+	if x.limitDispatcher == nil || x.limitDispatcher.accounts == nil {
+		x.stopLocked()
+	}
+	return errors.Join(kernel.ErrRosterReconciliation, err)
+}
+
+// replaceAccounts is called with lifecycleMu held. Only publish the new
+// credentials after every requested native mutation has succeeded.
+func (x *Xray) replaceAccounts(um xrayProxy.UserManager, toRemove []model.UserSpec, prepared []*protocol.MemoryUser) error {
+	if err := x.retireAccounts(toRemove); err != nil {
+		return fmt.Errorf("retire users: %w", err)
+	}
+	ctx := context.Background()
+
+	// Remove first, then add (order matters for UUID changes on same ID)
+	for _, u := range toRemove {
+		email := userEmail(u.ID)
+		if err := um.RemoveUser(ctx, email); err != nil {
+			if isXrayUserNotFoundErr(err) {
+				nlog.Core().Debug("xray: RemoveUser skipped in UpdateUsers", "user", u.ID, "error", err)
+				continue
+			}
+			return fmt.Errorf("remove user %d: %w", u.ID, err)
+		}
+	}
+	for _, account := range prepared {
+		if err := um.AddUser(ctx, account); err != nil {
+			return fmt.Errorf("install %s: %w", account.Email, err)
+		}
+	}
+	x.limitDispatcher.publishAccounts(prepared)
+	return nil
 }
 
 func isXrayUserNotFoundErr(err error) bool {
@@ -593,7 +593,11 @@ func (x *Xray) getUserManager() (xrayProxy.UserManager, error) {
 		return nil, fmt.Errorf("instance is nil")
 	}
 
-	im := x.instance.GetFeature(inbound.ManagerType())
+	return instanceUserManager(x.instance, x.inboundTag)
+}
+
+func instanceUserManager(inst *xrayCore.Instance, tag string) (xrayProxy.UserManager, error) {
+	im := inst.GetFeature(inbound.ManagerType())
 	if im == nil {
 		return nil, fmt.Errorf("inbound manager not available")
 	}
@@ -602,9 +606,9 @@ func (x *Xray) getUserManager() (xrayProxy.UserManager, error) {
 		return nil, fmt.Errorf("inbound manager type assertion failed")
 	}
 
-	handler, err := inboundMgr.GetHandler(context.Background(), x.inboundTag)
+	handler, err := inboundMgr.GetHandler(context.Background(), tag)
 	if err != nil {
-		return nil, fmt.Errorf("get handler %q: %w", x.inboundTag, err)
+		return nil, fmt.Errorf("get handler %q: %w", tag, err)
 	}
 
 	gi, ok := handler.(xrayProxy.GetInbound)
@@ -614,7 +618,7 @@ func (x *Xray) getUserManager() (xrayProxy.UserManager, error) {
 
 	um, ok := gi.GetInbound().(xrayProxy.UserManager)
 	if !ok {
-		return nil, fmt.Errorf("protocol %q does not support UserManager", x.protocol)
+		return nil, fmt.Errorf("inbound %q does not support UserManager", tag)
 	}
 
 	return um, nil

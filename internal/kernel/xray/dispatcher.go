@@ -4,16 +4,19 @@ import (
 	"context"
 	"errors"
 	"github.com/cedar2025/xboard-node/internal/kernel"
+	stdnet "net"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/cedar2025/xboard-node/internal/model"
 	xrayDispatcher "github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
@@ -65,10 +68,13 @@ type LimitDispatcher struct {
 
 	// Track all active TCP addresses, independently of the current limit.
 	// Needs deterministic IP ordering for kick decisions.
-	mu           sync.RWMutex
-	activeIPs    map[string]map[string]int // email → sourceIP → refcount
-	deviceLimits map[string]int            // email → max devices
-	emailToUID   map[string]int            // email → panel user ID
+	mu              sync.RWMutex
+	activeIPs       map[string]map[string]int // email → sourceIP → refcount
+	deviceLimits    map[string]int            // email → max devices
+	emailToUID      map[string]int            // email → panel user ID
+	managedSessions map[string]*sessionGroup
+	// A non-nil map gates dispatch on the account authenticated by the inbound.
+	accounts map[string]protocol.Account
 
 	managedTag string
 	userPolicy *atomic.Pointer[kernel.UserPolicy]
@@ -135,6 +141,13 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 			policyLimit = &limit
 		}
 	}
+	// The native UserManager prevents future handshakes. Keep accepted managed
+	// streams by identity so withdrawing an account also ends its active traffic.
+	if si.Tag == d.managedTag && d.managedTag != "" && (si.Conn != nil || d.accounts != nil) {
+		if !d.registerManagedSession(ctx, si.User, si.Conn) {
+			return "", "", false, errors.New("managed user is not active")
+		}
+	}
 	if si.Source.Address == nil || !si.Source.Address.Family().IsIP() {
 		d.mu.RLock()
 		limit := d.deviceLimits[email]
@@ -198,12 +211,127 @@ func (d *LimitDispatcher) Close() error {
 
 // ─── Limit management (called by Xray kernel) ──────────────────────────────
 
+// RegisterShadowsocksUDP receives the authenticated per-peer association, not
+// the shared UDP listener or the shorter-lived outbound dispatcher link.
+func (d *LimitDispatcher) RegisterShadowsocksUDP(ctx context.Context, user *protocol.MemoryUser, conn net.Conn) bool {
+	si := session.InboundFromContext(ctx)
+	if si == nil || si.Tag != d.managedTag || d.managedTag == "" {
+		return true
+	}
+	return d.registerManagedSession(ctx, user, conn)
+}
+
+type sessionGroup struct{ conns map[net.Conn]struct{} }
+
+func (d *LimitDispatcher) registerManagedSession(ctx context.Context, user *protocol.MemoryUser, conn net.Conn) bool {
+	email := user.Email
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.emailToUID != nil && d.emailToUID[email] == 0 {
+		return false
+	}
+	if d.accounts != nil {
+		installed := d.accounts[email]
+		if installed == nil || user.Account == nil || !installed.Equals(user.Account) {
+			return false
+		}
+	}
+	// Native UDP registered its association on authentication.
+	if conn == nil {
+		return true
+	}
+	if d.managedSessions == nil {
+		d.managedSessions = make(map[string]*sessionGroup)
+	}
+	group := d.managedSessions[email]
+	if group == nil {
+		group = &sessionGroup{conns: make(map[net.Conn]struct{})}
+		d.managedSessions[email] = group
+	}
+	if _, exists := group.conns[conn]; !exists {
+		group.conns[conn] = struct{}{}
+		context.AfterFunc(ctx, func() {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			delete(group.conns, conn)
+			if len(group.conns) == 0 && d.managedSessions[email] == group {
+				delete(d.managedSessions, email)
+			}
+		})
+	}
+	return true
+}
+
+// Lifecycle updates are serialized by Xray.lifecycleMu. Block registration
+// before taking the snapshot. Keep failed handles available for the next retry.
+func (d *LimitDispatcher) retireAccounts(users []model.UserSpec) error {
+	if d == nil || d.accounts == nil {
+		return nil
+	}
+	d.mu.Lock()
+	type handle struct {
+		email string
+		conn  net.Conn
+	}
+	var closing []handle
+	for _, u := range users {
+		email := userEmail(u.ID)
+		delete(d.accounts, email)
+		if group := d.managedSessions[email]; group != nil {
+			delete(d.managedSessions, email)
+			for conn := range group.conns {
+				closing = append(closing, handle{email, conn})
+			}
+		}
+	}
+	d.mu.Unlock()
+	var failures []error
+	for _, h := range closing {
+		if err := h.conn.Close(); err != nil && !errors.Is(err, stdnet.ErrClosed) {
+			failures = append(failures, err)
+			// Keep a failed close independent of the old context's delayed cleanup.
+			d.mu.Lock()
+			group := d.managedSessions[h.email]
+			if group == nil {
+				group = &sessionGroup{conns: make(map[net.Conn]struct{})}
+				d.managedSessions[h.email] = group
+			}
+			group.conns[h.conn] = struct{}{}
+			d.mu.Unlock()
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (d *LimitDispatcher) publishAccounts(users []*protocol.MemoryUser) {
+	if d == nil || d.accounts == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, u := range users {
+		d.accounts[u.Email] = u.Account
+	}
+}
+
 func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, _ map[string]int) {
 	d.mu.Lock()
 	d.emailToUID = emailToUID
 	d.deviceLimits = deviceLimits
+	var revoked []net.Conn
+	for email, sessions := range d.managedSessions {
+		if emailToUID[email] != 0 {
+			continue
+		}
+		for conn := range sessions.conns {
+			revoked = append(revoked, conn)
+		}
+		delete(d.managedSessions, email)
+	}
 	d.mu.Unlock()
-
+	for _, conn := range revoked {
+		conn.Close()
+	}
 }
 
 func (d *LimitDispatcher) ResetConns() {

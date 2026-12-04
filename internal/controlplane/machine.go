@@ -36,6 +36,9 @@ func NewMachinePanelControlPlane(
 	push PushClient,
 	registerFn func(statuses *StatusMailbox) *NodeMailbox,
 ) *MachinePanelControlPlane {
+	if client != nil {
+		client.SetDNSResolverSupport(kcfg.Type)
+	}
 	return &MachinePanelControlPlane{
 		client:     client,
 		kcfg:       kcfg,

@@ -3,22 +3,32 @@ package singbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	N "github.com/sagernet/sing/common/network"
 	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strconv"
 	"sync"
+	"time"
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/include"
+	boxlog "github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	nativeRoute "github.com/sagernet/sing-box/route"
+	"github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing/common/auth"
 	singJSON "github.com/sagernet/sing/common/json"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 	"golang.org/x/time/rate"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/download"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/nlog"
@@ -30,7 +40,13 @@ import (
 // to change credentials without restarting listeners. Other protocols rebuild
 // the instance with rollback on failure.
 type SingBox struct {
-	cfg config.KernelConfig
+	cfg            config.KernelConfig
+	activeOptions  option.Options
+	lazyCache      adapter.CacheFile
+	cacheScope     *adapter.Scope
+	resourceCtx    context.Context
+	ruleSetTimeout time.Duration
+	publicClient   func(time.Duration, http.RoundTripper) *http.Client
 
 	mu     sync.RWMutex
 	box    *box.Box
@@ -62,10 +78,16 @@ type SingBox struct {
 }
 
 func New(cfg config.KernelConfig) *SingBox {
-	return &SingBox{cfg: cfg}
+	return &SingBox{cfg: cfg, resourceCtx: context.Background(), ruleSetTimeout: 30 * time.Second, publicClient: download.Client}
 }
 
 var _ kernel.Kernel = (*SingBox)(nil)
+
+func (s *SingBox) SetResourceContext(ctx context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.resourceCtx = ctx
+}
 
 func (s *SingBox) Name() string { return "sing-box" }
 
@@ -98,22 +120,34 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 }
 
 func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
-	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls)
-	data, err := json.Marshal(cfgMap)
+	opts, err := s.effectiveOptions(include.Context(context.Background()), nodeConfig, users, tls)
 	if err != nil {
-		return fmt.Errorf("marshal config: %w", err)
+		return err
 	}
+	return s.startOptions(nodeConfig, users, tls, opts, s.downloadPolicy(nodeConfig, opts))
+}
 
-	nlog.Core().Debug("sing-box config generated", "len", len(data))
-
-	ctx, cancel := context.WithCancel(context.Background())
-	ctx = include.Context(ctx)
-
+func parseOptions(ctx context.Context, cfg M) (option.Options, error) {
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return option.Options{}, err
+	}
 	opts, err := singJSON.UnmarshalExtendedContext[option.Options](ctx, data)
 	if err != nil {
-		cancel()
-		return fmt.Errorf("parse sing-box options: %w", err)
+		return option.Options{}, fmt.Errorf("parse sing-box options: %w", err)
 	}
+	return opts, nil
+}
+
+func (s *SingBox) startOptions(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert, opts option.Options, policy *rule.RemoteDownloadPolicy) error {
+	if opts.Experimental != nil && opts.Experimental.CacheFile != nil && opts.Experimental.CacheFile.Enabled && opts.Experimental.CacheFile.Path != "" {
+		if err := os.MkdirAll(filepath.Dir(opts.Experimental.CacheFile.Path), 0755); err != nil {
+			return fmt.Errorf("create cache_file directory: %w", err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	ctx = include.Context(ctx)
+	ctx = service.ContextWith(ctx, policy)
 
 	instance, err := box.New(box.Options{
 		Context: ctx,
@@ -145,6 +179,8 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 		cancel()
 		return fmt.Errorf("start sing-box: %w", err)
 	}
+	policy.Commit(service.FromContext[adapter.CacheFile](ctx), boxlog.NewNOPFactory().Logger())
+	s.activeOptions = opts
 	s.box = instance
 	s.ctx = ctx
 	s.cancel = cancel
@@ -169,24 +205,54 @@ func (s *SingBox) reloadLocked(nodeConfig *model.NodeSpec, users []model.UserSpe
 		return fmt.Errorf("not running")
 	}
 	// Validate before releasing the current listeners.
-	data, err := json.Marshal(buildConfig(s.cfg, nodeConfig, users, tls))
+	opts, err := s.effectiveOptions(s.ctx, nodeConfig, users, tls)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", kernel.ErrResourcePreparation, err)
 	}
-	if _, err = singJSON.UnmarshalExtendedContext[option.Options](s.ctx, data); err != nil {
-		return fmt.Errorf("parse options: %w", err)
+	policy := s.downloadPolicy(nodeConfig, opts)
+	added, removed := kernel.UserDiff(s.users, users)
+	hot := len(added) == 0 && len(removed) == 0 && routeOnly(s.activeOptions, opts, s.cfg.ConfigDir) && reflect.DeepEqual(s.tls, tls)
+	if hot {
+		if err := s.openRoutingCache(opts); err != nil {
+			return fmt.Errorf("%w: %w", kernel.ErrResourcePreparation, err)
+		}
 	}
+	if err := s.prepareRemoteSets(nodeConfig, opts, policy); err != nil {
+		return fmt.Errorf("%w: %w", kernel.ErrResourcePreparation, err)
+	}
+	if hot {
+		router := service.FromContext[adapter.Router](s.ctx).(*nativeRoute.Router)
+		if err := router.ReplaceRouting(s.resourceCtx, *opts.Route, policy, s.routingCache(opts)); err == nil {
+			s.activeOptions = opts
+			s.users = users
+			s.nodeConfig = nodeConfig
+			s.tls = tls
+			nlog.Core().Info("sing-box: routing updated in place")
+			return nil
+		} else if !errors.Is(err, nativeRoute.ErrRouteRuntimeChange) {
+			return fmt.Errorf("%w: %w", kernel.ErrResourcePreparation, err)
+		}
+	}
+	nlog.Core().Info("sing-box: full reload for listener, accounts, DNS, outbound or platform configuration change")
+	previous := s.activeOptions
 	oldNode, oldUsers, oldTLS := s.nodeConfig, s.users, s.tls
 	s.stop()
-	if err := s.startLocked(nodeConfig, users, tls); err != nil {
+	if err := s.startOptions(nodeConfig, users, tls, opts, policy); err != nil {
 		allowed := model.IntersectUsers(oldUsers, users)
 		if len(allowed) == 0 {
 			return err
 		}
-		if rollbackErr := s.startLocked(oldNode, allowed, oldTLS); rollbackErr != nil {
+		// Rebuild only account records. Routing, resolvers, outbounds and
+		// certificates belong to the last applied snapshot, not today's file.
+		accounts, rollbackErr := parseOptions(include.Context(context.Background()), M{"inbounds": []M{buildInbound(oldNode, allowed, oldTLS)}})
+		if rollbackErr == nil {
+			previous.Inbounds = accounts.Inbounds
+			rollbackErr = s.startOptions(oldNode, allowed, oldTLS, previous, s.downloadPolicy(oldNode, previous))
+		}
+		if rollbackErr != nil {
 			return fmt.Errorf("reload: %v; restore previous config: %w", err, rollbackErr)
 		}
-		return err
+		return &kernel.RestoredError{Cause: err, Users: allowed}
 	}
 	return nil
 }
@@ -246,6 +312,11 @@ func (s *SingBox) stop() {
 		nlog.Core().Warn("sing-box: session drain timed out; reporting available counters")
 	}
 	s.box.Close()
+	if s.cacheScope != nil {
+		s.cacheScope.Close()
+		s.cacheScope = nil
+		s.lazyCache = nil
+	}
 	s.box = nil
 	s.ctx = nil
 }
@@ -436,6 +507,10 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 	if !ok || existing.Type() != inbound["type"] {
 		return s.reloadLocked(s.nodeConfig, users, s.tls)
 	}
+	accounts, err := parseOptions(s.ctx, M{"inbounds": []M{inbound}})
+	if err != nil {
+		return err
+	}
 	data, err := json.Marshal(inbound["users"])
 	if err != nil {
 		return fmt.Errorf("marshal inbound users: %w", err)
@@ -471,6 +546,7 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 		setTrackerUsers(s.connTracker, s.nodeConfig.Protocol, users)
 	}
 
+	s.activeOptions.Inbounds = accounts.Inbounds
 	nlog.Core().Debug("sing-box users hot-swapped", "users", len(users))
 	return nil
 }
@@ -524,4 +600,32 @@ func setTrackerUsers(t *ConnTracker, protocol string, users []model.UserSpec) {
 		protocol = "hysteria"
 	}
 	t.setUserMaps(ids, names, protocol+"-in")
+}
+
+func routeOnly(old, next option.Options, dir string) bool {
+	if old.Route == nil || next.Route == nil || !reflect.DeepEqual(old.Inbounds, next.Inbounds) {
+		return false
+	}
+	// Compare the effective JSON, including TLS credentials and custom settings.
+	var left, right M
+	if json.Unmarshal(old.RawMessage, &left) != nil || json.Unmarshal(next.RawMessage, &right) != nil {
+		return false
+	}
+	// A cache used solely by remote rule sets can be opened on demand.
+	expected := M{"cache_file": M{"enabled": true, "path": filepath.Join(dir, "cache.db")}}
+	for _, config := range []M{left, right} {
+		// Typed inbounds above include successful live account updates and rollback.
+		delete(config, "inbounds")
+		if hasRemoteSets(old) != hasRemoteSets(next) && dir != "" && reflect.DeepEqual(config["experimental"], expected) {
+			delete(config, "experimental")
+		}
+
+		r, ok := config["route"].(M)
+		if !ok {
+			return false
+		}
+		delete(r, "rules")
+		delete(r, "rule_set")
+	}
+	return reflect.DeepEqual(left, right)
 }

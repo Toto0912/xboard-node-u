@@ -49,6 +49,165 @@ index 5a816a7..ed9e76a 100644
  
 -var Version = "unknown"
 +var Version = "1.14.7-xboard.1"
+diff --git a/dns/router.go b/dns/router.go
+index 9834ad6..8f85751 100644
+--- a/dns/router.go
++++ b/dns/router.go
+@@ -52,6 +52,7 @@ type Router struct {
+ 	platformInterface     adapter.PlatformInterface
+ 	legacyDNSMode         bool
+ 	rulesAccess           sync.RWMutex
++	readers               *sync.WaitGroup
+ 	started               bool
+ 	closing               bool
+ }
+@@ -59,6 +60,7 @@ type Router struct {
+ func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOptions) (*Router, error) {
+ 	router := &Router{
+ 		ctx:                   ctx,
++		readers:               new(sync.WaitGroup),
+ 		logger:                logFactory.NewLogger("dns"),
+ 		transport:             service.FromContext[adapter.DNSTransportManager](ctx),
+ 		outbound:              service.FromContext[adapter.OutboundManager](ctx),
+@@ -129,7 +131,7 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOp
+ 
+ func (r *Router) Initialize(rules []option.DNSRule) error {
+ 	r.rawRules = append(r.rawRules[:0], rules...)
+-	newRules, _, _, err := r.buildRules(false)
++	newRules, _, _, err := r.buildRules(r.ctx, false)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -145,8 +147,10 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 			r.rulesAccess.Lock()
+ 			r.closing = true
+ 			runtimeRules := r.rules
++			readers := r.readers
+ 			r.rules = nil
+ 			r.rulesAccess.Unlock()
++			readers.Wait()
+ 			closeRules(runtimeRules)
+ 			return nil
+ 		})
+@@ -155,7 +159,7 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 		monitor.Finish()
+ 
+ 		monitor.Start("initialize DNS rules")
+-		newRules, legacyDNSMode, modeFlags, err := r.buildRules(true)
++		newRules, legacyDNSMode, modeFlags, err := r.buildRules(r.ctx, true)
+ 		monitor.Finish()
+ 		if err != nil {
+ 			return err
+@@ -180,14 +184,14 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 	return nil
+ }
+ 
+-func (r *Router) buildRules(startRules bool) ([]adapter.DNSRule, bool, dnsRuleModeFlags, error) {
++func (r *Router) buildRules(ctx context.Context, startRules bool) ([]adapter.DNSRule, bool, dnsRuleModeFlags, error) {
+ 	for i, ruleOptions := range r.rawRules {
+ 		err := R.ValidateNoNestedDNSRuleActions(ruleOptions)
+ 		if err != nil {
+ 			return nil, false, dnsRuleModeFlags{}, E.Cause(err, "parse dns rule[", i, "]")
+ 		}
+ 	}
+-	router := service.FromContext[adapter.Router](r.ctx)
++	router := service.FromContext[adapter.Router](ctx)
+ 	legacyDNSMode, modeFlags, err := resolveLegacyDNSMode(router, r.rawRules, nil)
+ 	if err != nil {
+ 		return nil, false, dnsRuleModeFlags{}, err
+@@ -209,7 +213,7 @@ func (r *Router) buildRules(startRules bool) ([]adapter.DNSRule, bool, dnsRuleMo
+ 	newRules := make([]adapter.DNSRule, 0, len(r.rawRules))
+ 	for i, ruleOptions := range r.rawRules {
+ 		var dnsRule adapter.DNSRule
+-		dnsRule, err = R.NewDNSRule(r.ctx, r.logger, ruleOptions, true, legacyDNSMode)
++		dnsRule, err = R.NewDNSRule(ctx, r.logger, ruleOptions, true, legacyDNSMode)
+ 		if err != nil {
+ 			closeRules(newRules)
+ 			return nil, false, dnsRuleModeFlags{}, E.Cause(err, "parse dns rule[", i, "]")
+@@ -1052,6 +1056,7 @@ func (r *Router) lookupWithRulesType(ctx context.Context, rules []adapter.DNSRul
+ }
+ 
+ type dnsExchangeContext struct {
++	readers       *sync.WaitGroup
+ 	ctx           context.Context
+ 	rules         []adapter.DNSRule
+ 	legacyDNSMode bool
+@@ -1098,6 +1103,8 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg) (*dnsEx
+ 		r.rulesAccess.RUnlock()
+ 		return nil, nil, E.New("dns router closed")
+ 	}
++	readers := r.readers
++	readers.Add(1)
+ 	rules := r.rules
+ 	legacyDNSMode := r.legacyDNSMode
+ 	r.rulesAccess.RUnlock()
+@@ -1119,6 +1126,7 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg) (*dnsEx
+ 	edns0Option := message.IsEdns0()
+ 	metadata.QueryDNSSEC = edns0Option != nil && edns0Option.Do()
+ 	return &dnsExchangeContext{
++		readers:       readers,
+ 		ctx:           ctx,
+ 		rules:         rules,
+ 		legacyDNSMode: legacyDNSMode,
+@@ -1271,6 +1279,7 @@ func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapte
+ 	if exchangeCtx == nil {
+ 		return earlyResponse, err
+ 	}
++	defer exchangeCtx.readers.Done()
+ 	ctx = exchangeCtx.ctx
+ 	var (
+ 		response  *mDNS.Msg
+@@ -1303,6 +1312,11 @@ func (r *Router) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options a
+ 		callback(earlyResponse, err)
+ 		return
+ 	}
++	complete := callback
++	callback = func(response *mDNS.Msg, err error) {
++		exchangeCtx.readers.Done()
++		complete(response, err)
++	}
+ 	ctx = exchangeCtx.ctx
+ 	if options.Transport != nil {
+ 		transport := options.Transport
+@@ -1341,6 +1355,9 @@ func (r *Router) Lookup(ctx context.Context, domain string, options adapter.DNSQ
+ 		r.rulesAccess.RUnlock()
+ 		return nil, E.New("dns router closed")
+ 	}
++	readers := r.readers
++	readers.Add(1)
++	defer readers.Done()
+ 	rules := r.rules
+ 	legacyDNSMode := r.legacyDNSMode
+ 	r.rulesAccess.RUnlock()
+@@ -1869,3 +1886,28 @@ func dnsRuleRace(rule option.DNSRule) bool {
+ 		return false
+ 	}
+ }
++
++// PublishRouting swaps DNS matchers bound to the new rule sets together with
++// their route generation. Older lookups retain their references until done.
++func (r *Router) PublishRouting(ctx context.Context, publish func()) (func(), error) {
++	if len(r.rawRules) == 0 {
++		publish()
++		return func() {}, nil
++	}
++	rules, legacy, _, err := r.buildRules(ctx, true)
++	if err != nil {
++		return nil, err
++	}
++	r.rulesAccess.Lock()
++	if r.closing {
++		r.rulesAccess.Unlock()
++		closeRules(rules)
++		return nil, E.New("dns router closed")
++	}
++	old, readers := r.rules, r.readers
++	r.rules, r.legacyDNSMode, r.readers = rules, legacy, new(sync.WaitGroup)
++	publish()
++	r.rulesAccess.Unlock()
++	r.ClearCache()
++	return func() { readers.Wait(); closeRules(old) }, nil
++}
 diff --git a/go.mod b/go.mod
 index aef61f9..6ff6271 100644
 --- a/go.mod
@@ -1518,7 +1677,7 @@ index 66bdcf0..88f56a9 100644
  	common.Close(source, destination)
  }
 diff --git a/route/route.go b/route/route.go
-index 282543f..272c323 100644
+index 282543f..eb4995d 100644
 --- a/route/route.go
 +++ b/route/route.go
 @@ -159,6 +159,15 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
@@ -1553,3 +1712,494 @@ index 282543f..272c323 100644
  		conn = tracker.RoutedPacketConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
  	}
  	if metadata.FakeIP {
+@@ -335,6 +353,8 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
+ }
+ 
+ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) adapter.PreMatchResult {
++	r.policyMu.RLock()
++	defer r.policyMu.RUnlock()
+ 	ctx := log.ContextWithNewID(r.ctx)
+ 	metadata.PreMatch = true
+ 	continueResult := adapter.PreMatchResult{Action: adapter.PreMatchContinue}
+@@ -343,7 +363,7 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
+ 	if err != nil {
+ 		return continueResult
+ 	}
+-	for currentRuleIndex, currentRule := range r.rules {
++	for currentRuleIndex, currentRule := range r.Rules() {
+ 		metadata.ResetRuleCache()
+ 		if !currentRule.Match(&metadata) {
+ 			continue
+@@ -609,13 +629,15 @@ func (r *Router) matchRule(
+ 	selectedRule adapter.Rule, selectedRuleIndex int,
+ 	buffers []*buf.Buffer, packetBuffers []*N.PacketBuffer, fatalErr error,
+ ) {
++	r.policyMu.RLock()
++	defer r.policyMu.RUnlock()
+ 	fatalErr = r.prepareMatchMetadata(ctx, metadata)
+ 	if fatalErr != nil {
+ 		return
+ 	}
+ 
+ match:
+-	for currentRuleIndex, currentRule := range r.rules {
++	for currentRuleIndex, currentRule := range r.Rules() {
+ 		metadata.ResetRuleCache()
+ 		if !currentRule.Match(metadata) {
+ 			continue
+diff --git a/route/router.go b/route/router.go
+index c10f121..29c820c 100644
+--- a/route/router.go
++++ b/route/router.go
+@@ -28,6 +28,9 @@ import (
+ var _ adapter.Router = (*Router)(nil)
+ 
+ type Router struct {
++	policyMu                     sync.RWMutex
++	policyScope                  *adapter.Scope
++	replacement                  atomic.Pointer[Router]
+ 	ctx                          context.Context
+ 	logger                       log.ContextLogger
+ 	inbound                      adapter.InboundManager
+@@ -137,8 +140,10 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 	monitor := taskmonitor.New(r.logger, C.StartTimeout)
+ 	switch stage {
+ 	case adapter.StartStateInitialize:
++		r.policyScope = adapter.NewScope(r.ctx, r.logger)
++		scope.Add(func() error { r.policyMu.Lock(); defer r.policyMu.Unlock(); return r.policyScope.Close() })
+ 		for _, ruleSet := range r.ruleSets {
+-			scope.Add(ruleSet.Close)
++			r.policyScope.Add(ruleSet.Close)
+ 		}
+ 		if r.needFindNeighbor {
+ 			if r.platformInterface != nil && r.platformInterface.UsePlatformNeighborResolver() {
+@@ -200,7 +205,7 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 		}
+ 		r.ruleSetUpdater = R.NewRuleSetUpdater(r.ctx, r.ruleSets)
+ 		if r.ruleSetUpdater != nil {
+-			scope.Add(r.ruleSetUpdater.Close)
++			r.policyScope.Add(r.ruleSetUpdater.Close)
+ 		}
+ 		r.network.Initialize(r.ruleSets)
+ 		for _, ruleSet := range r.ruleSets {
+@@ -235,7 +240,7 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 			r.processCache = processCache
+ 		}
+ 		for i, rule := range r.rules {
+-			scope.Add(rule.Close)
++			r.policyScope.Add(rule.Close)
+ 			monitor.Start("initialize rule[", i, "]")
+ 			err := rule.Start()
+ 			monitor.Finish()
+@@ -258,11 +263,17 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ }
+ 
+ func (r *Router) RuleSet(tag string) (adapter.RuleSet, bool) {
++	if current := r.replacement.Load(); current != nil {
++		return current.RuleSet(tag)
++	}
+ 	ruleSet, loaded := r.ruleSetMap[tag]
+ 	return ruleSet, loaded
+ }
+ 
+ func (r *Router) Rules() []adapter.Rule {
++	if current := r.replacement.Load(); current != nil {
++		return current.rules
++	}
+ 	return r.rules
+ }
+ 
+@@ -300,3 +311,104 @@ func (r *Router) ResetNetwork() {
+ 		r.processSearcher.ResetCache()
+ 	}
+ }
++
++// ReplaceRouting prepares a generation using the existing outbound and DNS
++// managers. Only the final publication waits for current routing decisions.
++func (r *Router) ReplaceRouting(ctx context.Context, options option.RouteOptions, policy *R.RemoteDownloadPolicy, cache adapter.CacheFile) error {
++	child, cancel := context.WithCancel(service.ExtendContext(r.ctx))
++	child = service.ContextWith(child, policy)
++	child = service.ContextWith[adapter.CacheFile](child, cache)
++	validator := &generationDNSValidator{active: service.FromContext[adapter.DNSRuleSetUpdateValidator](r.ctx)}
++	child = service.ContextWith[adapter.DNSRuleSetUpdateValidator](child, validator)
++	scope := adapter.NewScope(child, r.logger)
++	scope.Add(func() error { cancel(); return nil })
++	next := &Router{ctx: child, logger: r.logger, outbound: r.outbound, dnsTransport: r.dnsTransport, ruleSetMap: make(map[string]adapter.RuleSet)}
++	service.MustRegister[adapter.Router](child, next)
++	committed := false
++	defer func() {
++		if !committed {
++			scope.Close()
++		}
++	}()
++	if err := next.Initialize(options.Rules, options.RuleSet); err != nil {
++		return err
++	}
++	start := adapter.NewHTTPStartContext()
++	defer start.Close()
++	for _, set := range next.ruleSets {
++		scope.Add(set.Close)
++		if err := set.StartContext(ctx, start); err != nil {
++			return E.Cause(err, "prepare rule-set ", set.Name())
++		}
++		meta := set.Metadata()
++		if meta.ContainsProcessRule || meta.ContainsWIFIRule {
++			return ErrRouteRuntimeChange
++		}
++	}
++	if hasRule(options.Rules, isProcessRule) || hasRule(options.Rules, isNeighborRule) {
++		return ErrRouteRuntimeChange
++	}
++	if err := next.ValidateRuleActions(); err != nil {
++		return err
++	}
++	for _, rule := range next.rules {
++		scope.Add(rule.Close)
++		if err := rule.Start(); err != nil {
++			return err
++		}
++	}
++	updater := R.NewRuleSetUpdater(child, next.ruleSets)
++	if updater != nil {
++		scope.Add(updater.Close)
++	}
++	r.policyMu.Lock()
++	if err := ctx.Err(); err != nil {
++		r.policyMu.Unlock()
++		return err
++	}
++	old := r.policyScope
++	dns, ok := r.dns.(interface {
++		PublishRouting(context.Context, func()) (func(), error)
++	})
++	if !ok {
++		r.policyMu.Unlock()
++		return ErrRouteRuntimeChange
++	}
++	retire, err := dns.PublishRouting(child, func() {
++		r.policyScope = scope
++		r.replacement.Store(next)
++		validator.published.Store(true)
++		committed = true
++	})
++	r.policyMu.Unlock()
++	if err != nil {
++		return err
++	}
++	retire()
++	old.Close()
++	policy.Commit(cache, r.logger)
++	if updater != nil {
++		updater.Start()
++	}
++	for _, set := range next.ruleSets {
++		set.Cleanup()
++	}
++	return nil
++}
++
++// Platform process and Wi-Fi matchers require a full lifecycle transition.
++var ErrRouteRuntimeChange = E.New("routing update needs platform services")
++
++// Candidate sets are validated together by PublishRouting. Once published,
++// background changes must pass the active DNS router's usual validation.
++type generationDNSValidator struct {
++	published atomic.Bool
++	active    adapter.DNSRuleSetUpdateValidator
++}
++
++func (v *generationDNSValidator) ValidateRuleSetMetadataUpdate(tag string, metadata adapter.RuleSetMetadata) error {
++	if !v.published.Load() || v.active == nil {
++		return nil
++	}
++	return v.active.ValidateRuleSetMetadataUpdate(tag, metadata)
++}
+diff --git a/route/rule/rule_set_remote.go b/route/rule/rule_set_remote.go
+index a3d8bca..039a335 100644
+--- a/route/rule/rule_set_remote.go
++++ b/route/rule/rule_set_remote.go
+@@ -32,25 +32,27 @@ import (
+ var _ adapter.RuleSet = (*RemoteRuleSet)(nil)
+ 
+ type RemoteRuleSet struct {
+-	ctx            context.Context
+-	cancel         context.CancelFunc
+-	logger         logger.ContextLogger
+-	outbound       adapter.OutboundManager
+-	tag            string
+-	url            string
+-	urlHash        [32]byte
+-	initialPath    string
+-	options        option.RuleSet
+-	updateInterval time.Duration
+-	httpClient     *http.Client
+-	content        atomic.Pointer[ruleSetContent]
+-	lastUpdated    time.Time
+-	lastEtag       string
+-	cacheFile      adapter.CacheFile
+-	pauseManager   pause.Manager
+-	access         sync.Mutex
+-	callbacks      list.List[adapter.RuleSetUpdateCallback]
+-	refs           atomic.Int32
++	ctx             context.Context
++	cancel          context.CancelFunc
++	logger          logger.ContextLogger
++	outbound        adapter.OutboundManager
++	tag             string
++	url             string
++	urlHash         [32]byte
++	initialPath     string
++	options         option.RuleSet
++	updateInterval  time.Duration
++	httpClient      *http.Client
++	content         atomic.Pointer[ruleSetContent]
++	lastUpdated     time.Time
++	lastEtag        string
++	cacheFile       ruleSetCache
++	maxBytes        int64
++	downloadContext context.Context
++	pauseManager    pause.Manager
++	access          sync.Mutex
++	callbacks       list.List[adapter.RuleSetUpdateCallback]
++	refs            atomic.Int32
+ }
+ 
+ func NewRemoteRuleSet(ctx context.Context, logger logger.ContextLogger, tag string, options option.RuleSet) (*RemoteRuleSet, error) {
+@@ -92,18 +94,94 @@ func (s *RemoteRuleSet) String() string {
+ 	return s.content.Load().String()
+ }
+ 
++// RemoteDownloadPolicy lets an embedding application validate remote data before
++// replacing live listeners and apply the same transport policy to later refreshes.
++type RemoteDownloadPolicy struct {
++	Context       context.Context
++	Client        func(tag, url string, transport http.RoundTripper) (*http.Client, int64)
++	prepared      sync.Map
++	capture       bool
++	cache         ruleSetCache
++	pendingWrites sync.Map
++}
++
++type ruleSetCache interface {
++	LoadRuleSet(string) *adapter.SavedBinary
++	SaveRuleSet(string, *adapter.SavedBinary) error
++}
++
++type previewCache struct {
++	source ruleSetCache
++	saved  *adapter.SavedBinary
++}
++
++func (c *previewCache) LoadRuleSet(tag string) *adapter.SavedBinary {
++	if c.source != nil {
++		c.saved = c.source.LoadRuleSet(tag)
++	}
++	return c.saved
++}
++func (c *previewCache) SaveRuleSet(_ string, saved *adapter.SavedBinary) error {
++	c.saved = saved
++	return nil
++}
++
++// Prepare uses the live instance's transports and reads its cache without
++// publishing candidate data to it. The replacement consumes each snapshot once.
++func (p *RemoteDownloadPolicy) Prepare(ctx context.Context, probe *RemoteRuleSet, start *adapter.HTTPStartContext) error {
++	cache := &previewCache{source: service.FromContext[adapter.CacheFile](probe.ctx)}
++	probe.cacheFile = cache
++	defer probe.Close()
++	if err := probe.startContext(ctx, start, p, cache); err != nil {
++		return err
++	}
++	p.prepared.Store(probe.tag, cache.saved)
++	return nil
++}
++
+ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
+ 	s.cacheFile = service.FromContext[adapter.CacheFile](s.ctx)
++	policy := service.FromContext[*RemoteDownloadPolicy](s.ctx)
++	if policy != nil && policy.capture {
++		cache := &previewCache{source: policy.cache}
++		s.cacheFile = cache
++		if err := s.startContext(ctx, startContext, policy, cache); err != nil {
++			return err
++		}
++		policy.prepared.Store(s.tag, cache.saved)
++		return nil
++	}
++	return s.startContext(ctx, startContext, policy, nil)
++}
++
++func (s *RemoteRuleSet) startContext(ctx context.Context, startContext *adapter.HTTPStartContext, policy *RemoteDownloadPolicy, preview *previewCache) error {
+ 	transport, err := s.resolveTransport()
+ 	if err != nil {
+ 		return E.Cause(err, "create rule-set http client")
+ 	}
+ 	startContext.Register(transport)
+ 	s.httpClient = &http.Client{Transport: transport}
++	if policy != nil {
++		s.downloadContext = policy.Context
++		s.httpClient, s.maxBytes = policy.Client(s.tag, s.url, transport)
++		if preview == nil {
++			if value, ok := policy.prepared.Load(s.tag); ok {
++				saved := value.(*adapter.SavedBinary)
++				if err := s.loadBytes(saved.Content); err != nil {
++					return err
++				}
++				s.lastUpdated, s.lastEtag = saved.LastUpdated, saved.LastEtag
++				if s.cacheFile != nil && !saved.LastUpdated.IsZero() {
++					policy.pendingWrites.Store(s.tag, saved)
++				}
++				return nil
++			}
++		}
++	}
+ 	if s.cacheFile != nil {
+ 		savedSet := s.cacheFile.LoadRuleSet(s.tag)
+ 		if savedSet != nil {
+-			if len(savedSet.URLHash) > 0 && !bytes.Equal(savedSet.URLHash, s.urlHash[:]) {
++			if (len(savedSet.URLHash) > 0 || preview != nil) && !bytes.Equal(savedSet.URLHash, s.urlHash[:]) {
+ 				s.logger.Info("cached rule-set was downloaded from another URL, will refetch")
+ 			} else {
+ 				err = s.loadBytes(savedSet.Content)
+@@ -127,6 +205,9 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
+ 			s.logger.Warn(E.Cause(err, "load initial rule-set from ", s.initialPath))
+ 		} else {
+ 			loadedFromInitialPath = true
++			if preview != nil {
++				preview.saved = &adapter.SavedBinary{Content: content}
++			}
+ 		}
+ 	}
+ 	if s.lastUpdated.IsZero() && !loadedFromInitialPath {
+@@ -219,8 +300,8 @@ func (s *RemoteRuleSet) loadBytes(content []byte) error {
+ 	return nil
+ }
+ 
+-func (s *RemoteRuleSet) updateOnce() {
+-	err := s.fetch(s.ctx, false)
++func (s *RemoteRuleSet) updateOnce(ctx context.Context) {
++	err := s.fetch(ctx, false)
+ 	if err != nil {
+ 		s.logger.Error("fetch rule-set ", s.tag, ": ", err)
+ 	} else {
+@@ -229,6 +310,12 @@ func (s *RemoteRuleSet) updateOnce() {
+ }
+ 
+ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
++	if s.downloadContext != nil {
++		child, cancel := context.WithCancel(ctx)
++		stop := context.AfterFunc(s.downloadContext, cancel)
++		defer func() { stop(); cancel() }()
++		ctx = child
++	}
+ 	s.logger.Debug("updating rule-set ", s.tag, " from URL: ", s.url)
+ 	request, err := http.NewRequest("GET", s.url, nil)
+ 	if err != nil {
+@@ -248,6 +335,9 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
+ 	switch response.StatusCode {
+ 	case http.StatusOK:
+ 	case http.StatusNotModified:
++		if s.lastEtag == "" {
++			return E.New("unexpected 304 without a cached ETag")
++		}
+ 		s.lastUpdated = time.Now()
+ 		if s.cacheFile != nil {
+ 			savedRuleSet := s.cacheFile.LoadRuleSet(s.tag)
+@@ -266,18 +356,25 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
+ 	default:
+ 		return E.New("unexpected status: ", response.Status)
+ 	}
+-	content, err := io.ReadAll(response.Body)
++	var reader io.Reader = response.Body
++	if s.maxBytes > 0 {
++		if response.ContentLength > s.maxBytes {
++			return E.New("rule-set exceeds byte limit ", s.maxBytes)
++		}
++		reader = io.LimitReader(reader, s.maxBytes+1)
++	}
++	content, err := io.ReadAll(reader)
+ 	if err != nil {
+ 		return err
+ 	}
++	if s.maxBytes > 0 && int64(len(content)) > s.maxBytes {
++		return E.New("rule-set exceeds byte limit ", s.maxBytes)
++	}
+ 	err = s.loadBytes(content)
+ 	if err != nil {
+ 		return err
+ 	}
+-	eTagHeader := response.Header.Get("Etag")
+-	if eTagHeader != "" {
+-		s.lastEtag = eTagHeader
+-	}
++	s.lastEtag = response.Header.Get("Etag")
+ 	s.lastUpdated = time.Now()
+ 	if s.cacheFile != nil {
+ 		err = s.cacheFile.SaveRuleSet(s.tag, &adapter.SavedBinary{
+@@ -331,3 +428,28 @@ func (s *RemoteRuleSet) Match(metadata *adapter.InboundContext) bool {
+ func (s *RemoteRuleSet) loadContent() *ruleSetContent {
+ 	return s.content.Load()
+ }
++
++// CaptureWithCache records validated resources while the candidate transports
++// and DNS rules start together, without changing the live cache.
++func (p *RemoteDownloadPolicy) CaptureWithCache(cache adapter.CacheFile, start func() error) error {
++	p.cache, p.capture = cache, true
++	defer func() { p.cache = nil; p.capture = false }()
++	return start()
++}
++
++func (p *RemoteDownloadPolicy) Commit(cache adapter.CacheFile, log logger.ContextLogger) {
++	if p == nil {
++		return
++	}
++	p.prepared.Clear()
++	if cache == nil {
++		return
++	}
++	p.pendingWrites.Range(func(tag, value any) bool {
++		if err := cache.SaveRuleSet(tag.(string), value.(*adapter.SavedBinary)); err != nil {
++			log.Warn(E.Cause(err, "save prepared rule-set"))
++		}
++		p.pendingWrites.Delete(tag)
++		return true
++	})
++}
+diff --git a/route/rule/rule_set_updater.go b/route/rule/rule_set_updater.go
+index 66148c6..01c1d5a 100644
+--- a/route/rule/rule_set_updater.go
++++ b/route/rule/rule_set_updater.go
+@@ -11,6 +11,7 @@ import (
+ type RuleSetUpdater struct {
+ 	ctx      context.Context
+ 	cancel   context.CancelFunc
++	done     chan struct{}
+ 	ruleSets []*RemoteRuleSet
+ }
+ 
+@@ -34,11 +35,15 @@ func NewRuleSetUpdater(ctx context.Context, ruleSets []adapter.RuleSet) *RuleSet
+ }
+ 
+ func (u *RuleSetUpdater) Start() {
+-	go u.loopUpdate()
++	u.done = make(chan struct{})
++	go func() { defer close(u.done); u.loopUpdate() }()
+ }
+ 
+ func (u *RuleSetUpdater) Close() error {
+ 	u.cancel()
++	if u.done != nil {
++		<-u.done
++	}
+ 	return nil
+ }
+ 
+@@ -61,7 +66,7 @@ func (u *RuleSetUpdater) loopUpdate() {
+ 			if now.Before(nextUpdates[i]) {
+ 				continue
+ 			}
+-			ruleSet.updateOnce()
++			ruleSet.updateOnce(u.ctx)
+ 			nextUpdates[i] = now.Add(ruleSet.updateInterval)
+ 			updated = true
+ 		}

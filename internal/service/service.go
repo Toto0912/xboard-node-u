@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -263,8 +264,8 @@ func (s *Service) Run(ctx context.Context) error {
 	if owner, ok := s.source.(interface{ CloseIdleConnections() }); ok {
 		defer owner.CloseIdleConnections()
 	}
-	if x, ok := s.kernel.(*xray.Xray); ok {
-		x.SetResourceContext(ctx)
+	if k, ok := s.kernel.(interface{ SetResourceContext(context.Context) }); ok {
+		k.SetResourceContext(ctx)
 	}
 	// Start cert manager (handles auto-TLS or manual cert verification)
 	if err := s.cert.Start(ctx); err != nil {
@@ -740,6 +741,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 	case controlplane.EventConfigPending:
 		s.configMutSeq++
 		s.holdConfigGrants()
+		s.requestWSResync(ctx, "configuration_pending")
 	case controlplane.EventSyncConfig:
 		if event.Config == nil {
 			return
@@ -1342,17 +1344,34 @@ func (s *Service) applyKernelWithTLS(nc *model.NodeSpec, users []model.UserSpec,
 		return result
 	}
 	wasStopped := s.clearActivityIfStopped()
+	preserved := false
+	retain := func(err error) bool {
+		var restored *kernel.RestoredError
+		if errors.As(err, &restored) {
+			result.rolledBackUsers = cloneUsersNonNil(restored.Users)
+			return true
+		}
+		return errors.Is(err, kernel.ErrResourcePreparation)
+	}
 	activate := func() error {
 		if reload {
 			if err := s.kernel.Reload(nc, users, tlsCert); err == nil {
 				return nil
+			} else if retain(err) {
+				preserved = true
+				return err
 			} else {
 				nlog.Core().Warn("reload failed, restarting", "error", err)
 			}
 		}
-		return s.kernel.Start(nc, users, tlsCert)
+		err := s.kernel.Start(nc, users, tlsCert)
+		preserved = retain(err)
+		return err
 	}
 	rollback := func() error {
+		if preserved {
+			return nil
+		}
 		s.stopKernelInstance()
 		if old := s.appliedState.Config; old != nil && len(s.appliedState.Users) > 0 {
 			if err := s.trackKernelListener(old, func() error {
@@ -1445,6 +1464,9 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		return s.rebuildUsers(users)
 	}
 	added, removed, err := s.kernel.UpdateUsers(users)
+	if s.awaitAuthoritativeRoster(err) {
+		return false
+	}
 	if err != nil {
 		nlog.Core().Warn("user update failed, rebuilding from the requested list", "error", err)
 		return s.rebuildUsers(users)
@@ -1487,6 +1509,20 @@ func (s *Service) recordUserApplyFailure(target, rolledBack []model.UserSpec) {
 	}
 }
 
+// stageUserState has already restricted grants and pruned the rollback
+// snapshot. Keep the surviving sessions until a full REST roster arrives.
+func (s *Service) awaitAuthoritativeRoster(err error) bool {
+	if !errors.Is(err, kernel.ErrRosterReconciliation) {
+		return false
+	}
+	s.usersNeedsReapply = true
+	if !s.hasPendingForceResync() {
+		s.wsResyncWanted.Add(1)
+	}
+	nlog.Core().Warn("incomplete native user update, awaiting full REST roster", "error", err)
+	return true
+}
+
 // A WS delta cannot prove that a previously failed REST grant is still valid.
 func (s *Service) restrictPendingUsers(target []model.UserSpec) {
 	if s.configPending {
@@ -1518,7 +1554,8 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		case "remove":
 			s.restrictPendingUsers(subtractUsers(s.lastUsers, deltaUsers))
 		case "add":
-			s.restrictPendingUsers(mergeUsers(s.lastUsers, deltaUsers))
+			merged, _ := model.MergeUserDelta(s.lastUsers, deltaUsers)
+			s.restrictPendingUsers(merged)
 		}
 		return
 	}
@@ -1528,7 +1565,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		if deltaUsers == nil || len(deltaUsers) == 0 {
 			return
 		}
-		merged := mergeUsers(s.lastUsers, deltaUsers)
+		merged, updated := model.MergeUserDelta(s.lastUsers, deltaUsers)
 
 		if !s.kernel.IsRunning() {
 			s.appliedState.Users = s.stageUserState(merged, "")
@@ -1538,30 +1575,21 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			return
 		}
 
-		hasUUIDChange := false
-		for _, delta := range deltaUsers {
-			for _, old := range s.lastUsers {
-				if old.ID == delta.ID && old.UUID != delta.UUID {
-					hasUUIDChange = true
-					break
-				}
-			}
-			if hasUUIDChange {
-				break
-			}
-		}
-
 		s.appliedState.Users = s.stageUserState(merged, "")
 		var added int
 		var err error
-		if hasUUIDChange {
+		if updated {
 			added, _, err = s.kernel.UpdateUsers(merged)
 		} else {
 			added, err = s.kernel.AddUsers(deltaUsers)
-			if err != nil {
+			if err != nil && !errors.Is(err, kernel.ErrRosterReconciliation) {
 				nlog.Core().Warn(fmt.Sprintf("AddUsers failed: %v, falling back to UpdateUsers", err))
 				_, _, err = s.kernel.UpdateUsers(merged)
 			}
+		}
+		if s.awaitAuthoritativeRoster(err) {
+			s.pullViaAPIWithOptions(ctx, true)
+			return
 		}
 		if err != nil {
 			nlog.Core().Warn(fmt.Sprintf("user delta add failed: %v, restarting kernel", err))
@@ -1609,9 +1637,13 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 
 		s.appliedState.Users = s.stageUserState(filtered, "")
 		removed, err := s.kernel.RemoveUsers(deltaUsers)
-		if err != nil {
+		if err != nil && !errors.Is(err, kernel.ErrRosterReconciliation) {
 			nlog.Core().Warn(fmt.Sprintf("RemoveUsers failed: %v, falling back to UpdateUsers", err))
 			_, _, err = s.kernel.UpdateUsers(filtered)
+		}
+		if s.awaitAuthoritativeRoster(err) {
+			s.pullViaAPIWithOptions(ctx, true)
+			return
 		}
 		if err != nil {
 			nlog.Core().Warn(fmt.Sprintf("user delta remove failed: %v, restarting kernel", err))
@@ -1630,31 +1662,6 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 	default:
 		nlog.Core().Warn(fmt.Sprintf("unknown user delta action: %s", action))
 	}
-}
-
-// mergeUsers overlays deltaUsers onto base (keyed by ID). New users are
-// appended, existing users have their properties overwritten.
-func mergeUsers(base, delta []model.UserSpec) []model.UserSpec {
-	// Handle nil slices
-	if base == nil {
-		base = []model.UserSpec{}
-	}
-	if delta == nil {
-		return base
-	}
-
-	m := make(map[int]model.UserSpec, len(base))
-	for _, u := range base {
-		m[u.ID] = u
-	}
-	for _, u := range delta {
-		m[u.ID] = u
-	}
-	out := make([]model.UserSpec, 0, len(m))
-	for _, u := range m {
-		out = append(out, u)
-	}
-	return out
 }
 
 // subtractUsers returns base with all users in delta removed.
@@ -2044,6 +2051,13 @@ func validateCandidateFields(cfg *config.Config, kcfgSupported []string, spec *m
 }
 
 func validateTLSRequirements(spec *model.NodeSpec, tls kernel.TLSCert, kernelType string) error {
+	if kernelType == "xray" {
+		for _, r := range spec.Routes {
+			if r.Action == "resolve" {
+				return fmt.Errorf("DNS rule %d requires sing-box", r.ID)
+			}
+		}
+	}
 	needsCert := false
 	switch spec.Protocol {
 	case "hysteria", "hysteria2", "tuic", "anytls":

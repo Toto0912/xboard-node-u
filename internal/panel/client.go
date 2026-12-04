@@ -33,6 +33,7 @@ var (
 // When machineID > 0 the client uses machine-level authentication
 // (machine_id + token) instead of the legacy (token + node_type) scheme.
 type Client struct {
+	resolveDNS      bool
 	baseURL         string
 	token           string
 	nodeID          int
@@ -253,6 +254,11 @@ func (c *Client) userPath() string {
 	return "/api/v1/server/UniProxy/user"
 }
 
+// SetDNSResolverSupport is set by the per-node control plane before first use.
+func (c *Client) SetDNSResolverSupport(kernelType string) {
+	c.resolveDNS = kernelType == "singbox" || kernelType == "sing-box"
+}
+
 // GetConfig fetches node configuration and commits its ETag immediately. Returns nil if not modified (304).
 func (c *Client) GetConfig() (*NodeConfig, error) {
 	cfg, etag, err := c.GetConfigWithETag()
@@ -280,6 +286,9 @@ func (c *Client) GetConfigContext(ctx context.Context) (*NodeConfig, string, err
 
 	if resp.StatusCode == http.StatusNotModified {
 		return nil, "", nil
+	}
+	if resp.StatusCode == http.StatusConflict && resp.Header.Get("X-Xboard-Config-Error") == "dns_resolve_unsupported" {
+		return nil, "", fmt.Errorf("%w: DNS resolve unavailable", ErrIncompatibleConfig)
 	}
 	if c.machineID == 0 && resp.StatusCode == http.StatusGone && resp.Header.Get("X-Xboard-Node-State") == "revoked" {
 		return nil, "", ErrNodeRevoked
@@ -565,6 +574,9 @@ func (c *Client) doRequestContext(ctx context.Context, method, path string, body
 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	if c.resolveDNS && path == c.configPath() {
+		req.Header.Set("X-Xboard-DNS-Resolve", "1")
+	}
 	if ifNoneMatch != "" {
 		req.Header.Set("If-None-Match", ifNoneMatch)
 	}

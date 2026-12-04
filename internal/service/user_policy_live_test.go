@@ -114,7 +114,8 @@ func TestManagedPoliciesWaitForKernelAcknowledgement(t *testing.T) {
 					return conn
 				}
 				if !failure {
-					verifyWireConfigProtection(t, s, nc, a, b, open)
+					verifyWireConfigProtection(t, s, nc, a, b, open, false)
+					verifyWireConfigProtection(t, s, nc, a, b, open, true)
 				}
 				existing := open(a.UUID, "127.0.0.1")
 				if existing == nil {

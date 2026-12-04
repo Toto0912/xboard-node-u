@@ -611,7 +611,7 @@ func TestBuildConfig_AllProtocols_ValidJSON(t *testing.T) {
 // --- Routes ---
 
 func TestBuildRoutes_Default(t *testing.T) {
-	route := buildRoutes(nil, nil, nil)
+	route := buildRoutes(nil, nil, nil, nil)
 	assertMapValue(t, route, "final", "direct")
 
 	rules := route["rules"].([]M)
@@ -628,7 +628,7 @@ func TestBuildRoutes_WithCustomRules(t *testing.T) {
 		{ID: 2, Match: []string{"10.0.0.0/8"}, Action: "block"},
 		{ID: 3, Match: []string{"allowed.com"}, Action: "direct"},
 	}
-	route := buildRoutes(testRouteRules(rules), nil, nil)
+	route := buildRoutes(testRouteRules(rules), nil, nil, nil)
 	allRules := route["rules"].([]M)
 
 	if len(allRules) != 5 {
@@ -653,7 +653,7 @@ func TestBuildRoutes_MultiMatch(t *testing.T) {
 		{ID: 1, Match: []string{"*.evil.com", "bad.org", "192.168.1.0/24"}, Action: "block"},
 		{ID: 2, Match: []string{"*.bypass.com"}, Action: "direct"},
 	}
-	route := buildRoutes(testRouteRules(rules), nil, nil)
+	route := buildRoutes(testRouteRules(rules), nil, nil, nil)
 	allRules := route["rules"].([]M)
 
 	// 2 default private-IP rules + 1 domain rule + 1 CIDR rule + 1 domain rule = 5
@@ -699,7 +699,7 @@ func TestBuildRoutes_WithCustomRouteRules(t *testing.T) {
 			Action: model.RouteAction{Type: "direct"},
 		},
 	}
-	route := buildRoutes(nil, customRules, nil)
+	route := buildRoutes(nil, customRules, nil, nil)
 	allRules := route["rules"].([]M)
 	if len(allRules) != 9 {
 		t.Fatalf("rules count: got %d, want 9", len(allRules))
@@ -733,7 +733,7 @@ func TestBuildRoutes_StructuredCustomRulesRemainFirst(t *testing.T) {
 		Match:  model.RouteMatch{DomainSuffixes: []string{"structured.example"}},
 		Action: model.RouteAction{Type: "direct"},
 	}}
-	route := buildRoutes(nil, custom, raw)
+	route := buildRoutes(nil, custom, raw, nil)
 	allRules := route["rules"].([]M)
 	if allRules[0]["outbound"] != "direct" {
 		t.Fatalf("expected structured route first, got %v", allRules[0]["outbound"])
@@ -741,6 +741,121 @@ func TestBuildRoutes_StructuredCustomRulesRemainFirst(t *testing.T) {
 	if allRules[1]["outbound"] != "raw-tag" {
 		t.Fatalf("expected raw custom route second, got %v", allRules[1]["outbound"])
 	}
+}
+
+func TestBuildRoutes_PanelGeoRuleSets(t *testing.T) {
+	rules := []panel.RouteRule{
+		{
+			ID:     1,
+			Match:  []string{"geosite:category-ads-all", "geoip:cn", "geosite:alibaba@ads", "geosite:geolocation-!cn", "GeoSite:OpenAI", "GEOIP:CN"},
+			Action: "block",
+		},
+		{
+			ID:     2,
+			Match:  []string{"geosite:cn", "*.openai.com", "10.0.0.0/8", "geosite:"},
+			Action: "direct",
+		},
+		{
+			ID:     3,
+			Match:  []string{"geoip:../etc/passwd", "geosite:foo/bar", "geosite:foo?x=1"},
+			Action: "block",
+		},
+	}
+	route := buildRoutes(testRouteRules(rules), nil, nil, nil)
+	allRules := route["rules"].([]M)
+
+	// 2 default private-IP rules + rule1(rule_set) + rule2(domain_suffix, ip_cidr, rule_set) = 6
+	if len(allRules) != 6 {
+		t.Fatalf("rules count: got %d, want 6 (%v)", len(allRules), allRules)
+	}
+
+	// Rule #2: rule_set with deduplicated tags
+	rule1Set, ok := allRules[2]["rule_set"].([]string)
+	if !ok {
+		t.Fatalf("expected rule_set slice on rule 1, got %T", allRules[2]["rule_set"])
+	}
+	wantTags1 := []string{"geosite-category-ads-all", "geoip-cn", "geosite-alibaba@ads", "geosite-geolocation-!cn", "geosite-openai"}
+	if !reflect.DeepEqual(rule1Set, wantTags1) {
+		t.Fatalf("rule 1 rule_set tags: got %v, want %v", rule1Set, wantTags1)
+	}
+	assertMapValue(t, allRules[2], "outbound", "block")
+
+	// Rule #3..#5: mixed rule -> domain_suffix, ip_cidr, rule_set
+	if got := allRules[3]["domain_suffix"].([]string); !reflect.DeepEqual(got, []string{"openai.com"}) {
+		t.Fatalf("rule 2 domain_suffix: got %v", got)
+	}
+	if got := allRules[4]["ip_cidr"].([]string); !reflect.DeepEqual(got, []string{"10.0.0.0/8"}) {
+		t.Fatalf("rule 2 ip_cidr: got %v", got)
+	}
+	if got := allRules[5]["rule_set"].([]string); !reflect.DeepEqual(got, []string{"geosite-cn"}) {
+		t.Fatalf("rule 2 rule_set: got %v", got)
+	}
+	assertMapValue(t, allRules[5], "outbound", "direct")
+
+	// Verify route.rule_set definitions & SagerNet URLs (deduplicated)
+	ruleSets, ok := route["rule_set"].([]M)
+	if !ok {
+		t.Fatalf("expected route.rule_set, got %T", route["rule_set"])
+	}
+	if len(ruleSets) != 6 {
+		t.Fatalf("route.rule_set count: got %d, want 6", len(ruleSets))
+	}
+	wantEntries := []struct {
+		tag string
+		url string
+	}{
+		{"geosite-category-ads-all", "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs"},
+		{"geoip-cn", "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs"},
+		{"geosite-alibaba@ads", "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-alibaba@ads.srs"},
+		{"geosite-geolocation-!cn", "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-!cn.srs"},
+		{"geosite-openai", "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-openai.srs"},
+		{"geosite-cn", "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs"},
+	}
+	for i, want := range wantEntries {
+		rs := ruleSets[i]
+		assertMapValue(t, rs, "type", "remote")
+		assertMapValue(t, rs, "tag", want.tag)
+		assertMapValue(t, rs, "format", "binary")
+		assertMapValue(t, rs, "url", want.url)
+		assertMapValue(t, rs, "update_interval", "24h")
+	}
+}
+
+func TestBuildConfig_GeoRuleSetCacheAndCustomOverride(t *testing.T) {
+	nc := testNodeSpec(&panel.NodeConfig{
+		Protocol:   "vless",
+		ServerPort: 443,
+		Routes: []panel.RouteRule{
+			{ID: 1, Match: []string{"geosite:cn", "geoip:cn"}, Action: "direct"},
+		},
+	})
+	cfg := buildConfig(config.KernelConfig{Type: "singbox", ConfigDir: "/tmp/xb-test"}, nc, testUsers, kernel.TLSCert{})
+	exp, ok := cfg["experimental"].(M)
+	if !ok {
+		t.Fatalf("expected experimental block, got %T", cfg["experimental"])
+	}
+	cf, ok := exp["cache_file"].(M)
+	if !ok {
+		t.Fatalf("expected cache_file block, got %T", exp["cache_file"])
+	}
+	assertMapValue(t, cf, "enabled", true)
+
+	// Custom rule_set with same tag replaces auto-generated entry without duplicates
+	route := cfg["route"].(M)
+	mergeCustomSingboxRoute(cfg, map[string]any{
+		"rule_set": []any{
+			map[string]any{"type": "remote", "tag": "geosite-cn", "format": "binary", "url": "https://mirror.example/geosite-cn.srs"},
+			map[string]any{"type": "remote", "tag": "custom-extra", "format": "binary", "url": "https://mirror.example/extra.srs"},
+		},
+	})
+	mergedSets := route["rule_set"].([]M)
+	if len(mergedSets) != 3 {
+		t.Fatalf("merged rule_set len: got %d, want 3", len(mergedSets))
+	}
+	assertMapValue(t, mergedSets[1], "tag", "geosite-cn")
+	assertMapValue(t, mergedSets[1], "url", "https://mirror.example/geosite-cn.srs")
+	assertMapValue(t, mergedSets[0], "tag", "geoip-cn")
+	assertMapValue(t, mergedSets[2], "tag", "custom-extra")
 }
 
 // --- TLS Config ---
@@ -912,5 +1027,18 @@ func TestPanelNativeSingBoxTransportOptions(t *testing.T) {
 				assertMapValue(t, got, key, value)
 			}
 		})
+	}
+}
+
+func TestPanelPrivatePreservesActionAndPriority(t *testing.T) {
+	routes := []model.RouteRule{{Match: []string{"first.example"}, Action: "block"}, {Match: []string{"geoip:private"}, Action: "proxy", ActionValue: "preferred"}, {Match: []string{"last.example"}, Action: "direct"}}
+	cfg := buildRoutes(routes, nil, nil, nil)
+	rules := cfg["rules"].([]M)
+	if len(rules) < 3 {
+		t.Fatalf("rules=%v", rules)
+	}
+	rules = rules[len(rules)-3:]
+	if rules[0]["outbound"] != "block" || rules[1]["ip_is_private"] != true || rules[1]["outbound"] != "preferred" || rules[2]["outbound"] != "direct" || cfg["rule_set"] != nil {
+		t.Fatalf("incorrect private rule ordering: %v", cfg)
 	}
 }

@@ -4,12 +4,28 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 
 	"github.com/cedar2025/xboard-node/internal/model"
 	"golang.org/x/time/rate"
 )
+
+// RestoredError reports the exact credentials active after a failed rebuild.
+type RestoredError struct {
+	Cause error
+	Users []model.UserSpec
+}
+
+func (e *RestoredError) Error() string { return "restored previous configuration: " + e.Cause.Error() }
+func (e *RestoredError) Unwrap() error { return e.Cause }
+
+// ErrResourcePreparation signals that the running instance was never stopped.
+var ErrResourcePreparation = errors.New("prepare kernel resources")
+
+// ErrRosterReconciliation requires a fresh full roster after an incomplete native update.
+var ErrRosterReconciliation = errors.New("full roster required after an incomplete update")
 
 type Capabilities struct {
 	PerUserSpeedLimit    bool

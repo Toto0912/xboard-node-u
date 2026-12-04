@@ -347,7 +347,7 @@ func (w *WSClient) handleMessage(msg wsMessage) {
 	case "auth.success":
 		nlog.Core().Debug("ws auth confirmed")
 
-	case WSEventSyncConfig:
+	case WSEventSyncConfig, WSEventConfigPending:
 		w.handleDataEvent(msg)
 
 	case WSEventSyncUsers:
@@ -381,6 +381,14 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 	}
 
 	switch msg.Event {
+	case WSEventConfigPending:
+		var notice struct {
+			NodeID int `json:"node_id"`
+		}
+		if json.Unmarshal(msg.Data, &notice) != nil {
+			return
+		}
+		event.NodeID = notice.NodeID
 	case WSEventSyncConfig:
 		nlog.Core().Debug("ws sync config event received")
 		var envelope struct {

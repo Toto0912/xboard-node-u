@@ -25,11 +25,13 @@ type panelPushClient struct {
 }
 
 func NewPanelControlPlane(panelCfg config.PanelConfig, wsCfg config.WSConfig, kcfg config.KernelConfig) *PanelControlPlane {
+	client := panel.NewClient(panelCfg)
+	client.SetDNSResolverSupport(kcfg.Type)
 	return &PanelControlPlane{
 		cfg:    panelCfg,
 		wsCfg:  wsCfg,
 		kcfg:   kcfg,
-		client: panel.NewClient(panelCfg),
+		client: client,
 	}
 }
 

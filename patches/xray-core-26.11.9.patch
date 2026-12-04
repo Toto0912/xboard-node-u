@@ -372,7 +372,9 @@ index 70edbef..609c8d8 100644
  	newCtx = session.ContextWithContent(newCtx, &session.Content{SniffingRequest: sniffingRequest})
  	newCtx = session.ContextWithStreamSettings(newCtx, mss)
 diff --git a/app/proxyman/inbound/worker.go b/app/proxyman/inbound/worker.go
-index 4a3bb6d..b4d432f 100644
+old mode 100644
+new mode 100755
+index 4a3bb6d..3fd5226
 --- a/app/proxyman/inbound/worker.go
 +++ b/app/proxyman/inbound/worker.go
 @@ -27,6 +27,16 @@ import (
@@ -406,11 +408,62 @@ index 4a3bb6d..b4d432f 100644
  	sid := session.NewID()
  	ctx = c.ContextWithID(ctx, sid)
  
-@@ -332,6 +349,12 @@ func (w *udpWorker) callback(b *buf.Buffer, source net.Destination, originalDest
+@@ -179,14 +196,10 @@ type udpConn struct {
+ 	done             *done.Instance
+ 	uplink           stats.Counter
+ 	downlink         stats.Counter
+-	inactive         bool
++	ctx              context.Context
+ 	cancel           context.CancelFunc
+ }
+ 
+-func (c *udpConn) setInactive() {
+-	c.inactive = true
+-}
+-
+ func (c *udpConn) updateActivity() {
+ 	atomic.StoreInt64(&c.lastActivityTime, time.Now().Unix())
+ }
+@@ -212,6 +225,9 @@ func (c *udpConn) Read(buf []byte) (int, error) {
+ 
+ // Write implements io.Writer.
+ func (c *udpConn) Write(buf []byte) (int, error) {
++	if err := c.ctx.Err(); err != nil {
++		return 0, err
++	}
+ 	n, err := c.output(buf)
+ 	if c.downlink != nil {
+ 		c.downlink.Add(int64(n))
+@@ -223,9 +239,7 @@ func (c *udpConn) Write(buf []byte) (int, error) {
+ }
+ 
+ func (c *udpConn) Close() error {
+-	if c.cancel != nil {
+-		c.cancel()
+-	}
++	c.cancel()
+ 	common.Must(c.done.Close())
+ 	common.Must(common.Close(c.writer))
+ 	return nil
+@@ -287,7 +301,10 @@ func (w *udpWorker) getConnection(id connID) (*udpConn, bool) {
+ 	}
+ 
+ 	pReader, pWriter := pipe.New(pipe.DiscardOverflow(), pipe.WithSizeLimit(16*1024))
++	ctx, cancel := context.WithCancel(w.ctx)
+ 	conn := &udpConn{
++		ctx:    ctx,
++		cancel: cancel,
+ 		reader: pReader,
+ 		writer: pWriter,
+ 		output: func(b []byte) (int, error) {
+@@ -330,8 +347,13 @@ func (w *udpWorker) callback(b *buf.Buffer, source net.Destination, originalDest
+ 		common.Must(w.checker.Start())
+ 
  		go func() {
- 			ctx, cancel := context.WithCancel(w.ctx)
- 			conn.cancel = cancel
-+			finish, ok := trackSession(ctx, cancel, conn)
+-			ctx, cancel := context.WithCancel(w.ctx)
+-			conn.cancel = cancel
++			ctx := conn.ctx
++			finish, ok := trackSession(ctx, conn.cancel, conn)
 +			if !ok {
 +				conn.Close()
 +				return
@@ -419,7 +472,44 @@ index 4a3bb6d..b4d432f 100644
  			sid := session.NewID()
  			ctx = c.ContextWithID(ctx, sid)
  
-@@ -483,6 +506,13 @@ type dsWorker struct {
+@@ -362,18 +384,17 @@ func (w *udpWorker) callback(b *buf.Buffer, source net.Destination, originalDest
+ 				errors.LogInfoInner(ctx, err, "connection ends")
+ 			}
+ 			conn.Close()
+-			// conn not removed by checker TODO may be lock worker here is better
+-			if !conn.inactive {
+-				conn.setInactive()
+-				w.removeConn(id)
+-			}
++			w.removeConn(id, conn)
+ 		}()
+ 	}
+ }
+ 
+-func (w *udpWorker) removeConn(id connID) {
++func (w *udpWorker) removeConn(id connID, conn *udpConn) {
+ 	w.Lock()
+-	delete(w.activeConn, id)
++	// A packet may already have created a new association for the same peer.
++	if w.activeConn[id] == conn {
++		delete(w.activeConn, id)
++	}
+ 	w.Unlock()
+ }
+ 
+@@ -395,10 +416,7 @@ func (w *udpWorker) clean() error {
+ 
+ 	for addr, conn := range w.activeConn {
+ 		if nowSec-atomic.LoadInt64(&conn.lastActivityTime) > 2*60 {
+-			if !conn.inactive {
+-				conn.setInactive()
+-				delete(w.activeConn, addr)
+-			}
++			delete(w.activeConn, addr)
+ 			conn.Close()
+ 		}
+ 	}
+@@ -483,6 +501,13 @@ type dsWorker struct {
  
  func (w *dsWorker) callback(conn stat.Connection) {
  	ctx, cancel := context.WithCancel(w.ctx)
@@ -1350,3 +1440,58 @@ diff --git a/common/mux/writer.go b/common/mux/writer.go
  type Writer struct {
  	dest         net.Destination
  	writer       buf.Writer
+diff --git a/proxy/shadowsocks/server.go b/proxy/shadowsocks/server.go
+old mode 100644
+new mode 100755
+index 7c965b9..5d2ba49
+--- a/proxy/shadowsocks/server.go
++++ b/proxy/shadowsocks/server.go
+@@ -21,7 +21,13 @@ import (
+ 	"github.com/xtls/xray-core/transport/internet/udp"
+ )
+ 
++// Implemented by an embedding dispatcher that owns a managed user roster.
++type udpAssociationTracker interface {
++	RegisterShadowsocksUDP(context.Context, *protocol.MemoryUser, net.Conn) bool
++}
++
+ type Server struct {
++	udpTracker    udpAssociationTracker
+ 	config        *ServerConfig
+ 	validator     *Validator
+ 	policyManager policy.Manager
+@@ -50,7 +56,9 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
+ 		cone:          ctx.Value("cone").(bool),
+ 	}
+ 
+-	return s, nil
++	return s, core.RequireFeatures(ctx, func(d routing.Dispatcher) {
++		s.udpTracker, _ = d.(udpAssociationTracker)
++	})
+ }
+ 
+ // AddUser implements proxy.UserManager.AddUser().
+@@ -139,7 +147,11 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
+ 			break
+ 		}
+ 
+-		for _, payload := range mpayload {
++		for i, payload := range mpayload {
++			if err := ctx.Err(); err != nil {
++				buf.ReleaseMulti(mpayload[i:])
++				return err
++			}
+ 			var request *protocol.RequestHeader
+ 			var data *buf.Buffer
+ 			var err error
+@@ -151,6 +163,10 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
+ 			} else {
+ 				request, data, err = DecodeUDPPacket(s.validator, payload)
+ 				if err == nil {
++					if s.udpTracker != nil && !s.udpTracker.RegisterShadowsocksUDP(ctx, request.User, conn) {
++						buf.ReleaseMulti(mpayload[i:])
++						return errors.New("UDP account is no longer active")
++					}
+ 					inbound.User = request.User
+ 				}
+ 			}

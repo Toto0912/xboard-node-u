@@ -2603,3 +2603,23 @@ func TestCombinedMachineBatchNeverReloadsRevokedUser(t *testing.T) {
 		})
 	}
 }
+
+func TestResourcePreparationFailurePreservesRunningKernel(t *testing.T) {
+	k := &fakeKernel{running: true, reloadErr: kernel.ErrResourcePreparation, startErr: kernel.ErrResourcePreparation}
+	s := newTestService(k)
+	s.portHopping = porthopping.New(t.TempDir())
+	old := &model.NodeSpec{Protocol: "vless", ServerPort: 12345}
+	s.appliedState.Config = old
+	s.appliedState.Users = []model.UserSpec{{ID: 1, UUID: "valid"}}
+	next := *old
+	next.ServerPort++
+	for _, reload := range []bool{true, false} {
+		result := s.applyKernelWithTLS(&next, s.appliedState.Users, reload, kernel.TLSCert{})
+		if result.applied || result.rolledBackUsers != nil || k.stopCalls != 0 || !k.running || s.appliedState.Config != old {
+			t.Fatalf("reload=%v: result=%+v stops=%d", reload, result, k.stopCalls)
+		}
+	}
+	if k.reloadCalls != 1 || k.startCalls != 1 {
+		t.Fatalf("unexpected extra restart: reload=%d start=%d", k.reloadCalls, k.startCalls)
+	}
+}

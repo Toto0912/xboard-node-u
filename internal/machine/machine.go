@@ -185,6 +185,7 @@ func (o *Orchestrator) launchNode(ctx context.Context, mn panel.MachineNode, gen
 	nodeCfg := o.cfg.ExpandMachineNode(mn.ID, mn.Type)
 
 	perNodeClient := o.client.ForNode(mn.ID)
+	perNodeClient.SetDNSResolverSupport(nodeCfg.Kernel.Type)
 
 	// Pre-fetch node config to detect transport-based kernel requirements.
 	// If the transport (e.g. xhttp) is incompatible with the configured kernel
@@ -302,6 +303,7 @@ func (o *Orchestrator) checkKernelSwitch(ctx context.Context, mn panel.MachineNo
 
 	// Use fresh ETags so a hint or a rejected candidate never confirms itself.
 	client := o.client.ForNode(mn.ID)
+	client.SetDNSResolverSupport("singbox") // this check runs on a sing-box child before handoff
 	raw, _, err := client.GetConfigContext(ctx)
 	if err != nil || raw == nil {
 		nlog.Core().Warn("machine: kernel check could not confirm config", "node_id", mn.ID, "error", err)
