@@ -228,6 +228,7 @@ Xray 实例改为 `type: xray`，并引用单独的 Xray 自定义文件，例�
 | 路由规则 | `route.rules` 插入到已有规则前面 | `routing.rules` 插入到已有规则前面 |
 | 路由其他字段 | `route.rule_set` 追加，其余子字段覆盖 | `routing` 中除 `rules` 外的子字段覆盖，例如 `domainStrategy`、`balancers` |
 | 其他支持项 | `endpoints` 追加，`experimental` 整体替换 | 除受保护字段外的其他顶层项按键覆盖，例如 `api`、`transport`；仍须符合内核格式 |
+| 规则集 HTTP 客户端 | `http_clients` 使用本地配置中的完整列表，例如 `[{"tag":"mirror","detour":"direct"}]`，可用 `http_client` 引用标签 | 无此项 |
 | 不能通过此入口覆盖 | `inbounds`、`log`，以及上面未列出的顶层项 | `inbounds`、`log`、`stats`、`policy` |
 
 本地文件路由先于面板规则匹配。过宽的本地规则会提前接管流量；追加出站不会按标签替换已有出站，应使用不与自动生成或面板下发出站重复的标签。整个 DNS 对象被替换时，应在同一对象内保留仍需要的服务器与规则。

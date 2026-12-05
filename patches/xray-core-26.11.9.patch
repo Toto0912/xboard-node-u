@@ -2,7 +2,7 @@ diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
 index cae9735..bd07b76 100644
 --- a/app/dispatcher/default.go
 +++ b/app/dispatcher/default.go
-@@ -14,6 +14,7 @@
+@@ -14,6 +14,7 @@ import (
  	"github.com/xtls/xray-core/common/protocol"
  	"github.com/xtls/xray-core/common/session"
  	"github.com/xtls/xray-core/core"
@@ -10,7 +10,7 @@ index cae9735..bd07b76 100644
  	"github.com/xtls/xray-core/features/dns"
  	"github.com/xtls/xray-core/features/outbound"
  	"github.com/xtls/xray-core/features/policy"
-@@ -93,21 +94,22 @@
+@@ -93,21 +94,22 @@ func (r *cachedReader) Interrupt() {
  
  // DefaultDispatcher is a default implementation of Dispatcher.
  type DefaultDispatcher struct {
@@ -40,7 +40,7 @@ index cae9735..bd07b76 100644
  		}); err != nil {
  			return nil, err
  		}
-@@ -116,11 +118,12 @@
+@@ -116,11 +118,12 @@ func init() {
  }
  
  // Init initializes DefaultDispatcher.
@@ -54,7 +54,7 @@ index cae9735..bd07b76 100644
  	return nil
  }
  
-@@ -169,6 +172,7 @@
+@@ -169,6 +172,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
  				}
  			}
  		}
@@ -62,7 +62,7 @@ index cae9735..bd07b76 100644
  		if p.Stats.UserDownlink {
  			name := "user>>>" + user.Email + ">>>traffic>>>downlink"
  			if c, _ := d.stats.GetOrRegisterCounter(name); c != nil {
-@@ -178,6 +182,7 @@
+@@ -178,6 +182,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
  				}
  			}
  		}
@@ -70,15 +70,14 @@ index cae9735..bd07b76 100644
  
  		if p.Stats.UserOnline {
  			trackOnlineIP(ctx, d.stats, user.Email, sessionInbound.Source.Address.String())
-@@ -194,14 +199,23 @@
+@@ -194,14 +199,23 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
  		user = sessionInbound.User
  	}
  
 -	link.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader}
--
 +	uplink := &buf.TimeoutWrapperReader{Reader: link.Reader}
 +	link.Reader = uplink
-+
+ 
 +	var bandwidthManager bandwidth.Manager
 +	if feat := core.MustFromContext(ctx).GetFeature(bandwidth.ManagerType()); feat != nil {
 +		bandwidthManager, _ = feat.(bandwidth.Manager)
@@ -97,7 +96,7 @@ index cae9735..bd07b76 100644
  			}
  		}
  		if p.Stats.UserDownlink {
-@@ -213,6 +227,7 @@
+@@ -213,6 +227,7 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
  				}
  			}
  		}
@@ -105,20 +104,20 @@ index cae9735..bd07b76 100644
  		if p.Stats.UserOnline {
  			trackOnlineIP(ctx, statsManager, user.Email, sessionInbound.Source.Address.String())
  		}
-@@ -261,6 +276,13 @@
- 	}
- 
+@@ -263,6 +278,13 @@ func (d *DefaultDispatcher) shouldOverride(ctx context.Context, result SniffResu
  	return false
-+}
-+
+ }
+ 
 +func applyBandwidthLimit(ctx context.Context, writer buf.Writer, limiter bandwidth.Manager, user *protocol.MemoryUser) buf.Writer {
 +	if limiter == nil || user == nil || user.Email == "" {
 +		return writer
 +	}
 +	return &RateLimitWriter{Writer: writer, Manager: limiter, User: user.Email, Context: ctx}
- }
- 
++}
++
  // Dispatch implements routing.Dispatcher.
+ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destination) (*transport.Link, error) {
+ 	if !destination.IsValid() {
 diff --git a/app/dispatcher/ratelimit.go b/app/dispatcher/ratelimit.go
 new file mode 100644
 index 0000000..c74a682
@@ -372,9 +371,7 @@ index 70edbef..609c8d8 100644
  	newCtx = session.ContextWithContent(newCtx, &session.Content{SniffingRequest: sniffingRequest})
  	newCtx = session.ContextWithStreamSettings(newCtx, mss)
 diff --git a/app/proxyman/inbound/worker.go b/app/proxyman/inbound/worker.go
-old mode 100644
-new mode 100755
-index 4a3bb6d..3fd5226
+index 4a3bb6d..3fd5226 100644
 --- a/app/proxyman/inbound/worker.go
 +++ b/app/proxyman/inbound/worker.go
 @@ -27,6 +27,16 @@ import (
@@ -560,6 +557,78 @@ index 4c3b16a..de32586 100644
  		if err != nil {
  			errors.LogInfoInner(ctx, err, "failed to resolve ip for target ", ob.Target.Address.Domain())
  			if h.senderSettings.TargetStrategy.ForceIP() {
+diff --git a/app/proxyman/outbound/handler_test.go b/app/proxyman/outbound/handler_test.go
+index 7029442..db5b43c 100644
+--- a/app/proxyman/outbound/handler_test.go
++++ b/app/proxyman/outbound/handler_test.go
+@@ -107,11 +107,11 @@ func TestTagsCache(t *testing.T) {
+ 	v.AddFeature(ohm)
+ 	ctx := context.WithValue(context.Background(), xrayKey, v)
+ 
+-	stop_add_rm := false
++	var stopAddRemove atomic.Bool
+ 	wg_add_rm := sync.WaitGroup{}
+ 	addHandlers := func() {
+ 		defer wg_add_rm.Done()
+-		for !stop_add_rm {
++		for !stopAddRemove.Load() {
+ 			time.Sleep(delay)
+ 			idx := counter.Add(1)
+ 			tag := fmt.Sprintf("%s%d", tags_prefix, idx)
+@@ -134,7 +134,7 @@ func TestTagsCache(t *testing.T) {
+ 
+ 	rmHandlers := func() {
+ 		defer wg_add_rm.Done()
+-		for !stop_add_rm {
++		for !stopAddRemove.Load() {
+ 			time.Sleep(delay)
+ 			tags.Range(func(key interface{}, value interface{}) bool {
+ 				if _, ok := tags.LoadAndDelete(key); ok {
+@@ -149,10 +149,10 @@ func TestTagsCache(t *testing.T) {
+ 
+ 	selectors := []string{tags_prefix}
+ 	wg_get := sync.WaitGroup{}
+-	stop_get := false
++	var stopSelect atomic.Bool
+ 	getTags := func() {
+ 		defer wg_get.Done()
+-		for !stop_get {
++		for !stopSelect.Load() {
+ 			time.Sleep(delay)
+ 			_ = ohm.Select(selectors)
+ 			// t.Logf("get tags: %v", tag)
+@@ -168,8 +168,8 @@ func TestTagsCache(t *testing.T) {
+ 	}
+ 
+ 	time.Sleep(test_duration)
+-	stop_add_rm = true
++	stopAddRemove.Store(true)
+ 	wg_add_rm.Wait()
+-	stop_get = true
++	stopSelect.Store(true)
+ 	wg_get.Wait()
+ }
+diff --git a/app/proxyman/outbound/outbound.go b/app/proxyman/outbound/outbound.go
+index d865428..6d96f00 100644
+--- a/app/proxyman/outbound/outbound.go
++++ b/app/proxyman/outbound/outbound.go
+@@ -163,13 +163,13 @@ func (m *Manager) ListHandlers(ctx context.Context) []outbound.Handler {
+ // Select implements outbound.HandlerSelector.
+ func (m *Manager) Select(selectors []string) []string {
+ 	key := strings.Join(selectors, ",")
++	m.access.RLock()
++	defer m.access.RUnlock()
++
+ 	if cache, ok := m.tagsCache.Load(key); ok {
+ 		return cache.([]string)
+ 	}
+ 
+-	m.access.RLock()
+-	defer m.access.RUnlock()
+-
+ 	tags := make([]string, 0, len(selectors))
+ 
+ 	for tag := range m.taggedHandler {
 diff --git a/common/buf/io.go b/common/buf/io.go
 index 4f0e64f..24a1ed3 100644
 --- a/common/buf/io.go
@@ -630,11 +699,169 @@ index 4f0e64f..24a1ed3 100644
  	if r.done == nil {
  		r.done = make(chan struct{})
  		go func() {
+diff --git a/common/mux/server.go b/common/mux/server.go
+index 8dd48a1..305e789 100644
+--- a/common/mux/server.go
++++ b/common/mux/server.go
+@@ -85,6 +85,7 @@ func (s *Server) Close() error {
+ }
+ 
+ type ServerWorker struct {
++	registry       *XUDPRegistry
+ 	dispatcher     routing.Dispatcher
+ 	link           *transport.Link
+ 	sessionManager *SessionManager
+@@ -93,7 +94,22 @@ type ServerWorker struct {
+ }
+ 
+ func NewServerWorker(ctx context.Context, d routing.Dispatcher, link *transport.Link) (*ServerWorker, error) {
++	ctx, cancel := context.WithCancel(ctx)
++	registry := &XUDPManager
++	if tracker, ok := d.(interface {
++		MuxRegistry(context.Context) (*XUDPRegistry, bool)
++	}); ok {
++		owned, allowed := tracker.MuxRegistry(ctx)
++		if !allowed {
++			cancel()
++			return nil, errors.New("mux account retired")
++		}
++		if owned != nil {
++			registry = owned
++		}
++	}
+ 	worker := &ServerWorker{
++		registry:       registry,
+ 		dispatcher:     d,
+ 		link:           &transport.Link{Reader: link.Reader, Writer: &MutexWriter{Writer: link.Writer}},
+ 		sessionManager: NewSessionManager(),
+@@ -103,7 +119,7 @@ func NewServerWorker(ctx context.Context, d routing.Dispatcher, link *transport.
+ 	if inbound := session.InboundFromContext(ctx); inbound != nil {
+ 		inbound.CanSpliceCopy = 3
+ 	}
+-	go worker.run(ctx)
++	go func() { defer cancel(); worker.run(ctx) }()
+ 	go worker.monitor()
+ 	return worker, nil
+ }
+@@ -197,27 +213,41 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
+ 		if err != nil {
+ 			return err
+ 		}
+-		XUDPManager.Lock()
+-		x := XUDPManager.Map[meta.GlobalID]
++		reg := w.registry
++		reg.Lock()
++		if reg.retired {
++			reg.Unlock()
++			buf.ReleaseMulti(mb)
++			return errors.New("mux account retired")
++		}
++		reg.preparing.Add(1)
++		defer reg.preparing.Done()
++		x := reg.Map[meta.GlobalID]
++		var previous *Session
+ 		if x == nil {
+-			x = &XUDP{GlobalID: meta.GlobalID}
+-			XUDPManager.Map[meta.GlobalID] = x
+-			XUDPManager.Unlock()
++			x = &XUDP{GlobalID: meta.GlobalID, owner: reg}
++			reg.Map[meta.GlobalID] = x
++			reg.Unlock()
+ 		} else {
+ 			if x.Status == Initializing { // nearly impossible
+-				XUDPManager.Unlock()
++				reg.Unlock()
++				buf.ReleaseMulti(mb)
+ 				errors.LogWarningInner(ctx, errors.New("conflict"), "XUDP hit ", meta.GlobalID)
+ 				// It's not a good idea to return an err here, so just let client wait.
+ 				// Client will receive an End frame after sending a Keep frame.
+ 				return nil
+ 			}
+ 			x.Status = Initializing
+-			XUDPManager.Unlock()
+-			x.Mux.Close(false) // detach from previous Mux
++			if x.expiry != nil {
++				x.expiry.Stop()
++			}
++			previous = x.Mux
++			reg.Unlock()
++			previous.Close(false) // detach from previous Mux
+ 			b := buf.New()
+ 			b.Write(mb[0].Bytes())
+ 			b.UDP = mb[0].UDP
+-			if err = x.Mux.output.WriteMultiBuffer(mb); err != nil {
++			if err = previous.output.WriteMultiBuffer(mb); err != nil {
+ 				x.Interrupt()
+ 				mb = buf.MultiBuffer{b}
+ 			} else {
+@@ -231,33 +261,51 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
+ 			// Actually, it won't return an error in Xray-core's implementations.
+ 			link, err := w.dispatcher.Dispatch(ctx, meta.Target)
+ 			if err != nil {
+-				XUDPManager.Lock()
+-				delete(XUDPManager.Map, x.GlobalID)
+-				XUDPManager.Unlock()
++				reg.Lock()
++				delete(reg.Map, x.GlobalID)
++				reg.Unlock()
++				buf.ReleaseMulti(mb)
+ 				err = errors.New("XUDP new ", meta.GlobalID).Base(errors.New("failed to dispatch request to ", meta.Target).Base(err))
+ 				return err // it will break the whole Mux connection
+ 			}
+-			link.Writer.WriteMultiBuffer(mb) // it's meaningless to test a new pipe
+-			x.Mux = &Session{
++			reg.Lock()
++			if reg.retired {
++				reg.Unlock()
++				buf.ReleaseMulti(mb)
++				common.Interrupt(link.Reader)
++				common.Interrupt(link.Writer)
++				return errors.New("mux account retired")
++			}
++			previous = &Session{
+ 				input:  link.Reader,
+ 				output: link.Writer,
+ 			}
++			x.Mux = previous
++			reg.Unlock()
++			link.Writer.WriteMultiBuffer(mb)
+ 			errors.LogInfoInner(ctx, err, "XUDP new ", meta.GlobalID)
+ 		}
+-		x.Mux = &Session{
+-			input:        x.Mux.input,
+-			output:       x.Mux.output,
++		next := &Session{
++			input:        previous.input,
++			output:       previous.output,
+ 			parent:       w.sessionManager,
+ 			ID:           meta.SessionID,
+ 			transferType: protocol.TransferTypePacket,
+ 			XUDP:         x,
+ 		}
++		reg.Lock()
++		if reg.retired {
++			reg.Unlock()
++			return errors.New("mux account retired")
++		}
++		x.Mux = next
+ 		x.Status = Active
+-		if !w.sessionManager.Add(x.Mux) {
+-			x.Mux.Close(false)
++		reg.Unlock()
++		if !w.sessionManager.Add(next) {
++			next.Close(false)
+ 			return errors.New("failed to add new session")
+ 		}
+-		go handle(ctx, x.Mux, w.link.Writer)
++		go handle(ctx, next, w.link.Writer)
+ 		return nil
+ 	}
+ 
 diff --git a/common/mux/session.go b/common/mux/session.go
-index 53bc535..5157de5 100644
+index 53bc535..827b25c 100644
 --- a/common/mux/session.go
 +++ b/common/mux/session.go
-@@ -186,11 +186,20 @@ func (s *Session) Close(locked bool) error {
+@@ -186,18 +186,48 @@ func (s *Session) Close(locked bool) error {
  		common.Close(s.output)
  	} else {
  		// Stop existing handle(), then trigger writer.Close().
@@ -643,6 +870,8 @@ index 53bc535..5157de5 100644
 -		runtime.Gosched()
 -		// If the error set by ReturnAnError still exists, clear it.
 -		s.input.(*pipe.Reader).Recover()
+-		XUDPManager.Lock()
+-		if s.XUDP.Status == Active {
 +		// Note that s.output may be dispatcher.SizeStatWriter or the input may be
 +		// a timeout/stat wrapper over the original pipe reader.
 +		switch input := s.input.(type) {
@@ -650,16 +879,102 @@ index 53bc535..5157de5 100644
 +			input.ReturnAnError(io.EOF)
 +			runtime.Gosched()
 +			input.Recover()
-+		case interface{ ReturnAnError(error); Recover() error }:
++		case interface {
++			ReturnAnError(error)
++			Recover() error
++		}:
 +			input.ReturnAnError(io.EOF)
 +			runtime.Gosched()
 +			input.Recover()
 +		default:
 +			common.Interrupt(s.input)
 +		}
- 		XUDPManager.Lock()
- 		if s.XUDP.Status == Active {
++		registry := s.XUDP.owner
++		if registry == nil {
++			registry = &XUDPManager
++		}
++		registry.Lock()
++		if registry.Map[s.XUDP.GlobalID] == s.XUDP && s.XUDP.Mux == s && s.XUDP.Status == Active {
  			s.XUDP.Expire = time.Now().Add(time.Minute)
+ 			s.XUDP.Status = Expiring
++			if registry != &XUDPManager {
++				x := s.XUDP
++				x.expiry = time.AfterFunc(time.Minute, func() {
++					registry.Lock()
++					if registry.Map[x.GlobalID] != x || x.Status != Expiring || x.Mux != s {
++						registry.Unlock()
++						return
++					}
++					delete(registry.Map, x.GlobalID)
++					registry.Unlock()
++					common.Interrupt(s.input)
++					common.Interrupt(s.output)
++				})
++			}
+ 			errors.LogDebug(context.Background(), "XUDP put ", s.XUDP.GlobalID)
+ 		}
+-		XUDPManager.Unlock()
++		registry.Unlock()
+ 	}
+ 	s.parent.Remove(locked, s.ID)
+ 	return nil
+@@ -218,6 +248,8 @@ const (
+ )
+ 
+ type XUDP struct {
++	owner    *XUDPRegistry
++	expiry   *time.Timer
+ 	GlobalID [8]byte
+ 	Status   uint64
+ 	Expire   time.Time
+@@ -229,9 +261,45 @@ func (x *XUDP) Interrupt() {
+ 	common.Close(x.Mux.output)
+ }
+ 
+-var XUDPManager struct {
++type XUDPRegistry struct {
+ 	sync.Mutex
+-	Map map[[8]byte]*XUDP
++	Map       map[[8]byte]*XUDP
++	retired   bool
++	preparing sync.WaitGroup
++}
++
++var XUDPManager XUDPRegistry
++
++func NewXUDPRegistry() *XUDPRegistry { return &XUDPRegistry{Map: make(map[[8]byte]*XUDP)} }
++
++// Retire prevents any new registration and interrupts activity of this account
++// alone. Preparations already admitted must finish withdrawing their links.
++func (r *XUDPRegistry) Retire(ctx context.Context) error {
++	r.Lock()
++	r.retired = true
++	var sessions []*Session
++	for id, x := range r.Map {
++		delete(r.Map, id)
++		if x.expiry != nil {
++			x.expiry.Stop()
++		}
++		if x.Mux != nil {
++			sessions = append(sessions, x.Mux)
++		}
++	}
++	r.Unlock()
++	for _, s := range sessions {
++		common.Interrupt(s.input)
++		common.Interrupt(s.output)
++	}
++	drained := make(chan struct{})
++	go func() { r.preparing.Wait(); close(drained) }()
++	select {
++	case <-drained:
++		return nil
++	case <-ctx.Done():
++		return ctx.Err()
++	}
+ }
+ 
+ func init() {
 diff --git a/common/mux/session_internal_test.go b/common/mux/session_internal_test.go
 new file mode 100644
 index 0000000..b485168
@@ -689,6 +1004,20 @@ index 0000000..b485168
 +		t.Fatalf("Recover() error = %v, want EOF or nil", err)
 +	}
 +}
+diff --git a/common/mux/writer.go b/common/mux/writer.go
+index ac5ec6c..5fb0cec 100644
+--- a/common/mux/writer.go
++++ b/common/mux/writer.go
+@@ -22,6 +22,9 @@ func (w *MutexWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 	return w.Writer.WriteMultiBuffer(mb)
+ }
+ 
++// Interrupt the underlying pipe without waiting for a blocked write to release the mutex.
++func (w *MutexWriter) Interrupt() { common.Interrupt(w.Writer) }
++
+ type Writer struct {
+ 	dest         net.Destination
+ 	writer       buf.Writer
 diff --git a/common/type.go b/common/type.go
 index d3de166..eecb0f3 100644
 --- a/common/type.go
@@ -948,6 +1277,307 @@ index 6215647..e4c961c 100644
  						if err != nil {
  							// drop packet if resolve failed when forceIP
  							if strategy.ForceIP() {
+diff --git a/proxy/hysteria/account/config.go b/proxy/hysteria/account/config.go
+index 401dfd0..3ee1f0a 100644
+--- a/proxy/hysteria/account/config.go
++++ b/proxy/hysteria/account/config.go
+@@ -1,6 +1,7 @@
+ package account
+ 
+ import (
++	"context"
+ 	"sync"
+ 
+ 	"github.com/xtls/xray-core/common/net"
+@@ -40,9 +41,41 @@ func (a *MemoryAccount) ToProto() proto.Message {
+ }
+ 
+ type Validator struct {
+-	users sync.Map
+-	ids   sync.Map
+-	mu    sync.Mutex
++	users    sync.Map
++	ids      sync.Map
++	mu       sync.Mutex
++	sessions map[string]map[*quicLease]struct{}
++}
++
++type quicLease struct{ close func() }
++
++// AuthenticateAndTrack serializes authentication with revocation of the QUIC parent.
++func (v *Validator) AuthenticateAndTrack(ctx context.Context, auth string, close func()) *protocol.MemoryUser {
++	v.mu.Lock()
++	defer v.mu.Unlock()
++	user := v.Get(auth)
++	if user == nil {
++		return nil
++	}
++	if v.sessions == nil {
++		v.sessions = make(map[string]map[*quicLease]struct{})
++	}
++	group := v.sessions[user.Email]
++	if group == nil {
++		group = make(map[*quicLease]struct{})
++		v.sessions[user.Email] = group
++	}
++	l := &quicLease{close}
++	group[l] = struct{}{}
++	context.AfterFunc(ctx, func() {
++		v.mu.Lock()
++		defer v.mu.Unlock()
++		delete(v.sessions[user.Email], l)
++		if len(v.sessions[user.Email]) == 0 {
++			delete(v.sessions, user.Email)
++		}
++	})
++	return user
+ }
+ 
+ func NewValidator() *Validator {
+@@ -63,6 +96,8 @@ func (v *Validator) Add(user *protocol.MemoryUser) (err error) {
+ 
+ func (v *Validator) DelByEmail(email string) (err error) {
+ 	v.mu.Lock()
++	leases := v.sessions[email]
++	delete(v.sessions, email)
+ 	if user := v.GetByEmail(email); user != nil {
+ 		auth := user.Account.(*MemoryAccount).Auth
+ 		v.users.Delete(auth)
+@@ -73,6 +108,9 @@ func (v *Validator) DelByEmail(email string) (err error) {
+ 		}
+ 	}
+ 	v.mu.Unlock()
++	for lease := range leases {
++		lease.close()
++	}
+ 	return
+ }
+ 
+@@ -85,7 +123,7 @@ func (v *Validator) Get(auth string) (user *protocol.MemoryUser) {
+ 					Email: user.Email,
+ 					Level: user.Level,
+ 					Account: &MemoryAccount{
+-						Auth: auth,
++						Auth: user.Account.(*MemoryAccount).Auth,
+ 						VR:   VR,
+ 					},
+ 				}
+diff --git a/proxy/hysteria/server.go b/proxy/hysteria/server.go
+index 8debcc1..c542654 100644
+--- a/proxy/hysteria/server.go
++++ b/proxy/hysteria/server.go
+@@ -99,7 +99,11 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
+ 		}
+ 	}
+ 
+-	if _, ok := iConn.(*hysteria.InterConn); ok {
++	if packet, ok := iConn.(*hysteria.InterConn); ok {
++		// Closing the authenticated datagram session also retires its outbound link.
++		ctx, cancel := context.WithCancel(ctx)
++		release := context.AfterFunc(packet.Context(), cancel)
++		defer func() { release(); cancel() }()
+ 		reader := &UDPReader{
+ 			reader: conn,
+ 			df:     &Defragger{},
+diff --git a/proxy/shadowsocks/server.go b/proxy/shadowsocks/server.go
+index 7c965b9..5d2ba49 100644
+--- a/proxy/shadowsocks/server.go
++++ b/proxy/shadowsocks/server.go
+@@ -21,7 +21,13 @@ import (
+ 	"github.com/xtls/xray-core/transport/internet/udp"
+ )
+ 
++// Implemented by an embedding dispatcher that owns a managed user roster.
++type udpAssociationTracker interface {
++	RegisterShadowsocksUDP(context.Context, *protocol.MemoryUser, net.Conn) bool
++}
++
+ type Server struct {
++	udpTracker    udpAssociationTracker
+ 	config        *ServerConfig
+ 	validator     *Validator
+ 	policyManager policy.Manager
+@@ -50,7 +56,9 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
+ 		cone:          ctx.Value("cone").(bool),
+ 	}
+ 
+-	return s, nil
++	return s, core.RequireFeatures(ctx, func(d routing.Dispatcher) {
++		s.udpTracker, _ = d.(udpAssociationTracker)
++	})
+ }
+ 
+ // AddUser implements proxy.UserManager.AddUser().
+@@ -139,7 +147,11 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
+ 			break
+ 		}
+ 
+-		for _, payload := range mpayload {
++		for i, payload := range mpayload {
++			if err := ctx.Err(); err != nil {
++				buf.ReleaseMulti(mpayload[i:])
++				return err
++			}
+ 			var request *protocol.RequestHeader
+ 			var data *buf.Buffer
+ 			var err error
+@@ -151,6 +163,10 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
+ 			} else {
+ 				request, data, err = DecodeUDPPacket(s.validator, payload)
+ 				if err == nil {
++					if s.udpTracker != nil && !s.udpTracker.RegisterShadowsocksUDP(ctx, request.User, conn) {
++						buf.ReleaseMulti(mpayload[i:])
++						return errors.New("UDP account is no longer active")
++					}
+ 					inbound.User = request.User
+ 				}
+ 			}
+diff --git a/proxy/shadowsocks_2022/inbound_multi.go b/proxy/shadowsocks_2022/inbound_multi.go
+index 185e061..79254b8 100644
+--- a/proxy/shadowsocks_2022/inbound_multi.go
++++ b/proxy/shadowsocks_2022/inbound_multi.go
+@@ -33,7 +33,7 @@ func init() {
+ }
+ 
+ type MultiUserInbound struct {
+-	sync.Mutex
++	sync.RWMutex
+ 	networks        []net.Network
+ 	method          *CipherMethod
+ 	masterPSK       []byte
+@@ -153,6 +153,15 @@ func (i *MultiUserInbound) RemoveUser(ctx context.Context, email string) error {
+ 	pskHash := DeriveUserPSKHash(u.Account.(*MemoryAccount).Key)
+ 	i.usersByHash.Delete(pskHash)
+ 	i.userCount.Add(-1)
++	i.udpSessions.sessions.Range(func(id uint64, session *ServerUDPSession) bool {
++		session.Lock()
++		owned := session.User == u
++		session.Unlock()
++		if owned && i.udpSessions.sessions.CompareAndDelete(id, session) {
++			session.Close()
++		}
++		return true
++	})
+ 
+ 	return nil
+ }
+@@ -329,6 +338,11 @@ func (i *MultiUserInbound) processUDP(ctx context.Context, conn stat.Connection,
+ 				continue
+ 			}
+ 
++			i.RLock()
++			if active, ok := i.usersByEmail.Load(strings.ToLower(currentUser.Email)); !ok || active != currentUser {
++				i.RUnlock()
++				continue
++			}
+ 			sessionItem.Lock()
+ 			if sessionItem.User == nil {
+ 				sessionItem.User = currentUser
+@@ -342,12 +356,17 @@ func (i *MultiUserInbound) processUDP(ctx context.Context, conn stat.Connection,
+ 			} else {
+ 				var err error
+ 				link, err = sessionItem.EnsureLink(ctx, conn, decoded.Destination, dispatcher, i.policyManager, func(replyDest net.Destination, payload []byte) ([]byte, error) {
+-					return i.encodeServerUDPPacket(sessionID, userPSK, replyDest, payload)
++					if err := sessionItem.EnsureServerState(i.method, userPSK); err != nil {
++						return nil, err
++					}
++					return sessionItem.EncodeServerPacket(i.method, sessionID, replyDest, payload)
+ 				})
+ 				if err != nil {
++					i.RUnlock()
+ 					continue
+ 				}
+ 			}
++			i.RUnlock()
+ 
+ 			pBuf := buf.New()
+ 			pBuf.Write(decoded.Payload)
+diff --git a/proxy/shadowsocks_2022/replay.go b/proxy/shadowsocks_2022/replay.go
+index 056acbb..5a4c8ad 100644
+--- a/proxy/shadowsocks_2022/replay.go
++++ b/proxy/shadowsocks_2022/replay.go
+@@ -162,8 +162,7 @@ func (m *UDPSessionManager) cleanup(now int64) {
+ 		timeoutSec = 60
+ 	}
+ 	m.sessions.Range(func(k uint64, v *ServerUDPSession) bool {
+-		if now-v.LastActive.Load() > timeoutSec {
+-			m.sessions.Delete(k)
++		if now-v.LastActive.Load() > timeoutSec && m.sessions.CompareAndDelete(k, v) {
+ 			v.Close()
+ 		}
+ 		return true
+diff --git a/proxy/shadowsocks_2022/shadowsocks_2022.go b/proxy/shadowsocks_2022/shadowsocks_2022.go
+index 1556c33..df90c49 100644
+--- a/proxy/shadowsocks_2022/shadowsocks_2022.go
++++ b/proxy/shadowsocks_2022/shadowsocks_2022.go
+@@ -66,7 +66,12 @@ func (s *ServerUDPSession) EnsureLink(
+ 	sessCtx, cancel := context.WithCancel(ctx)
+ 	inbound := session.InboundFromContext(sessCtx)
+ 	if inbound != nil && s.User != nil {
+-		inbound.User = s.User
++		current := *inbound
++		current.User = s.User
++		// The native association owns the UDP link. This peer socket may
++		// carry other accounts, so it must not be registered as user-owned.
++		current.Conn = nil
++		sessCtx = session.ContextWithInbound(sessCtx, &current)
+ 	}
+ 	var email string
+ 	var level uint32
+@@ -90,7 +95,7 @@ func (s *ServerUDPSession) EnsureLink(
+ 	sessionPolicy := policyManager.ForLevel(level)
+ 	s.timer = signal.CancelAfterInactivity(sessCtx, func() {
+ 		if s.manager != nil {
+-			s.manager.Delete(s.SessionID)
++			s.manager.sessions.CompareAndDelete(s.SessionID, s)
+ 		}
+ 		s.Close()
+ 		cancel()
+diff --git a/testing/servers/udp/udp.go b/testing/servers/udp/udp.go
+index c927d5e..4769e04 100644
+--- a/testing/servers/udp/udp.go
++++ b/testing/servers/udp/udp.go
+@@ -1,7 +1,9 @@
+ package udp
+ 
+ import (
++	"errors"
+ 	"fmt"
++	stdnet "net"
+ 
+ 	"github.com/xtls/xray-core/common/net"
+ )
+@@ -9,7 +11,6 @@ import (
+ type Server struct {
+ 	Port         net.Port
+ 	MsgProcessor func(msg []byte) []byte
+-	accepting    bool
+ 	conn         *net.UDPConn
+ }
+ 
+@@ -32,11 +33,13 @@ func (server *Server) Start() (net.Destination, error) {
+ }
+ 
+ func (server *Server) handleConnection(conn *net.UDPConn) {
+-	server.accepting = true
+-	for server.accepting {
++	for {
+ 		buffer := make([]byte, 2*1024)
+ 		nBytes, addr, err := conn.ReadFromUDP(buffer)
+ 		if err != nil {
++			if errors.Is(err, stdnet.ErrClosed) {
++				return
++			}
+ 			fmt.Printf("Failed to read from UDP: %v\n", err)
+ 			continue
+ 		}
+@@ -49,6 +52,5 @@ func (server *Server) handleConnection(conn *net.UDPConn) {
+ }
+ 
+ func (server *Server) Close() error {
+-	server.accepting = false
+ 	return server.conn.Close()
+ }
 diff --git a/transport/internet/config.pb.go b/transport/internet/config.pb.go
 index ec24ef9..67c3ef2 100644
 --- a/transport/internet/config.pb.go
@@ -1082,7 +1712,7 @@ index 6d7b905..65c1f9b 100644
 +	NewDialerFeatures(dc, om).SetDefault()
  }
 diff --git a/transport/internet/dialer_features_test.go b/transport/internet/dialer_features_test.go
-new file mode 100755
+new file mode 100644
 index 0000000..50b195e
 --- /dev/null
 +++ b/transport/internet/dialer_features_test.go
@@ -1144,8 +1774,32 @@ index 0000000..50b195e
 +		t.Fatal("closing the last instance retained its DNS client")
 +	}
 +}
+diff --git a/transport/internet/httpupgrade/connection.go b/transport/internet/httpupgrade/connection.go
+index 1bc4d75..a870b79 100644
+--- a/transport/internet/httpupgrade/connection.go
++++ b/transport/internet/httpupgrade/connection.go
+@@ -1,6 +1,9 @@
+ package httpupgrade
+ 
+-import "net"
++import (
++	"github.com/xtls/xray-core/transport/internet/stat"
++	"net"
++)
+ 
+ type connection struct {
+ 	net.Conn
+@@ -14,6 +17,8 @@ func newConnection(conn net.Conn, remoteAddr net.Addr) *connection {
+ 	}
+ }
+ 
++func (c *connection) Abort() error { return stat.Abort(c.Conn) }
++
+ func (c *connection) RemoteAddr() net.Addr {
+ 	return c.remoteAddr
+ }
 diff --git a/transport/internet/hysteria/conn.go b/transport/internet/hysteria/conn.go
-index 5e801ee..ec9d286 100644
+index 5e801ee..9117357 100644
 --- a/transport/internet/hysteria/conn.go
 +++ b/transport/internet/hysteria/conn.go
 @@ -5,6 +5,7 @@ import (
@@ -1156,7 +1810,18 @@ index 5e801ee..ec9d286 100644
  	"time"
  
  	"github.com/apernet/quic-go"
-@@ -95,7 +96,7 @@ type InterConn struct {
+@@ -88,20 +89,24 @@ func (c *interConn) SetWriteDeadline(t time.Time) error {
+ }
+ 
+ type InterConn struct {
+-	local  net.Addr
+-	remote net.Addr
++	lifetime context.Context
++	cancel   context.CancelFunc
++	local    net.Addr
++	remote   net.Addr
+ 
+ 	id     uint32
  	ch     chan []byte
  	time   time.Time
  	mutex  sync.Mutex
@@ -1165,7 +1830,15 @@ index 5e801ee..ec9d286 100644
  
  	write func(p []byte) error
  	close func()
-@@ -129,7 +130,7 @@ func (c *InterConn) Read(p []byte) (int, error) {
+ 	user  *protocol.MemoryUser
+ }
+ 
++func (i *InterConn) Context() context.Context { return i.lifetime }
++
+ func (i *InterConn) User() *protocol.MemoryUser {
+ 	return i.user
+ }
+@@ -129,7 +134,7 @@ func (c *InterConn) Read(p []byte) (int, error) {
  }
  
  func (c *InterConn) Write(p []byte) (int, error) {
@@ -1174,17 +1847,20 @@ index 5e801ee..ec9d286 100644
  		return 0, io.ErrClosedPipe
  	}
  	binary.BigEndian.PutUint32(p, c.id)
-@@ -179,8 +180,7 @@ type udpSessionManager struct {
+@@ -179,8 +184,10 @@ type udpSessionManager struct {
  }
  
  func (m *udpSessionManager) close(udpConn *InterConn) {
 -	if !udpConn.closed {
 -		udpConn.closed = true
 +	if !udpConn.closed.Swap(true) {
++		if udpConn.cancel != nil {
++			udpConn.cancel()
++		}
  		close(udpConn.ch)
  		delete(m.m, udpConn.id)
  	}
-@@ -191,11 +191,12 @@ func (m *udpSessionManager) clean() {
+@@ -191,11 +198,12 @@ func (m *udpSessionManager) clean() {
  	defer ticker.Stop()
  
  	for range ticker.C {
@@ -1198,8 +1874,16 @@ index 5e801ee..ec9d286 100644
  		now := time.Now()
  		timeoutConn := make([]*InterConn, 0, len(m.m))
  		for _, udpConn := range m.m {
+@@ -301,6 +309,7 @@ func (m *udpSessionManager) feed(id uint32, d []byte) {
+ 			m.close(udpConn)
+ 			m.Unlock()
+ 		}
++		udpConn.lifetime, udpConn.cancel = context.WithCancel(m.conn.Context())
+ 		udpConn.user = m.user
+ 		m.m[id] = udpConn
+ 		m.addConn(udpConn)
 diff --git a/transport/internet/hysteria/hub.go b/transport/internet/hysteria/hub.go
-index 441db87..ec725a4 100644
+index 441db87..ce15f13 100644
 --- a/transport/internet/hysteria/hub.go
 +++ b/transport/internet/hysteria/hub.go
 @@ -41,6 +41,15 @@ type httpHandler struct {
@@ -1227,6 +1911,15 @@ index 441db87..ec725a4 100644
  			w.Header().Set(CommonHeaderPadding, AuthResponsePadding.String())
  			w.WriteHeader(StatusAuthOK)
  			return true
+@@ -60,7 +69,7 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
+ 		var user *protocol.MemoryUser
+ 		var ok bool
+ 		if h.validator != nil && h.validator.NotEmpty() {
+-			user = h.validator.Get(auth)
++			user = h.validator.AuthenticateAndTrack(h.conn.Context(), auth, func() { _ = h.conn.CloseWithError(closeErrCodeOK, "") })
+ 		} else if h.config.Auth != "" {
+ 			ok = auth == h.config.Auth
+ 		}
 @@ -75,12 +84,22 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
  			case "reno":
  			case "bbr":
@@ -1260,6 +1953,27 @@ index 441db87..ec725a4 100644
  			w.Header().Set(CommonHeaderPadding, AuthResponsePadding.String())
  			w.WriteHeader(StatusAuthOK)
  			return true
+@@ -118,7 +137,10 @@ func (h *httpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ }
+ 
+ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, err error) (bool, error) {
+-	if err != nil || !h.auth {
++	h.Lock()
++	authed, user := h.auth, h.user
++	h.Unlock()
++	if err != nil || !authed {
+ 		return false, nil
+ 	}
+ 
+@@ -133,7 +155,7 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream,
+ 			local:  h.conn.LocalAddr(),
+ 			remote: h.conn.RemoteAddr(),
+ 
+-			user: h.user,
++			user: user,
+ 			lock: make(chan struct{}, 1),
+ 		})
+ 		return true, nil
 diff --git a/transport/internet/memory_settings.go b/transport/internet/memory_settings.go
 index 6277151..6450f00 100644
 --- a/transport/internet/memory_settings.go
@@ -1310,188 +2024,108 @@ index b52f5a7..e2f50d8 100644
  			if streamSettings.SocketSettings != nil && streamSettings.SocketSettings.Penetrate {
  				streamSettings.DownloadSettings.SocketSettings = streamSettings.SocketSettings
  			}
-diff --git a/app/proxyman/outbound/handler_test.go b/app/proxyman/outbound/handler_test.go
-index 7029442..db5b43c 100644
---- a/app/proxyman/outbound/handler_test.go
-+++ b/app/proxyman/outbound/handler_test.go
-@@ -107,11 +107,11 @@ func TestTagsCache(t *testing.T) {
- 	v.AddFeature(ohm)
- 	ctx := context.WithValue(context.Background(), xrayKey, v)
- 
--	stop_add_rm := false
-+	var stopAddRemove atomic.Bool
- 	wg_add_rm := sync.WaitGroup{}
- 	addHandlers := func() {
- 		defer wg_add_rm.Done()
--		for !stop_add_rm {
-+		for !stopAddRemove.Load() {
- 			time.Sleep(delay)
- 			idx := counter.Add(1)
- 			tag := fmt.Sprintf("%s%d", tags_prefix, idx)
-@@ -134,7 +134,7 @@ func TestTagsCache(t *testing.T) {
- 
- 	rmHandlers := func() {
- 		defer wg_add_rm.Done()
--		for !stop_add_rm {
-+		for !stopAddRemove.Load() {
- 			time.Sleep(delay)
- 			tags.Range(func(key interface{}, value interface{}) bool {
- 				if _, ok := tags.LoadAndDelete(key); ok {
-@@ -149,10 +149,10 @@ func TestTagsCache(t *testing.T) {
- 
- 	selectors := []string{tags_prefix}
- 	wg_get := sync.WaitGroup{}
--	stop_get := false
-+	var stopSelect atomic.Bool
- 	getTags := func() {
- 		defer wg_get.Done()
--		for !stop_get {
-+		for !stopSelect.Load() {
- 			time.Sleep(delay)
- 			_ = ohm.Select(selectors)
- 			// t.Logf("get tags: %v", tag)
-@@ -168,8 +168,8 @@ func TestTagsCache(t *testing.T) {
- 	}
- 
- 	time.Sleep(test_duration)
--	stop_add_rm = true
-+	stopAddRemove.Store(true)
- 	wg_add_rm.Wait()
--	stop_get = true
-+	stopSelect.Store(true)
- 	wg_get.Wait()
- }
-diff --git a/app/proxyman/outbound/outbound.go b/app/proxyman/outbound/outbound.go
-index d865428..6d96f00 100644
---- a/app/proxyman/outbound/outbound.go
-+++ b/app/proxyman/outbound/outbound.go
-@@ -163,13 +163,13 @@ func (m *Manager) ListHandlers(ctx context.Context) []outbound.Handler {
- // Select implements outbound.HandlerSelector.
- func (m *Manager) Select(selectors []string) []string {
- 	key := strings.Join(selectors, ",")
-+	m.access.RLock()
-+	defer m.access.RUnlock()
-+
- 	if cache, ok := m.tagsCache.Load(key); ok {
- 		return cache.([]string)
- 	}
- 
--	m.access.RLock()
--	defer m.access.RUnlock()
--
- 	tags := make([]string, 0, len(selectors))
- 
- 	for tag := range m.taggedHandler {
-diff --git a/testing/servers/udp/udp.go b/testing/servers/udp/udp.go
-index c927d5e..4769e04 100644
---- a/testing/servers/udp/udp.go
-+++ b/testing/servers/udp/udp.go
-@@ -1,7 +1,9 @@
- package udp
- 
- import (
-+	"errors"
- 	"fmt"
-+	stdnet "net"
- 
- 	"github.com/xtls/xray-core/common/net"
- )
-@@ -9,7 +11,6 @@ import (
- type Server struct {
- 	Port         net.Port
- 	MsgProcessor func(msg []byte) []byte
--	accepting    bool
- 	conn         *net.UDPConn
+diff --git a/transport/internet/stat/connection.go b/transport/internet/stat/connection.go
+index b039b29..ea6b6c3 100644
+--- a/transport/internet/stat/connection.go
++++ b/transport/internet/stat/connection.go
+@@ -33,6 +33,18 @@ func (c *CounterConnection) Write(b []byte) (int, error) {
+ 	return nBytes, err
  }
  
-@@ -32,11 +33,13 @@ func (server *Server) Start() (net.Destination, error) {
- }
- 
- func (server *Server) handleConnection(conn *net.UDPConn) {
--	server.accepting = true
--	for server.accepting {
-+	for {
- 		buffer := make([]byte, 2*1024)
- 		nBytes, addr, err := conn.ReadFromUDP(buffer)
- 		if err != nil {
-+			if errors.Is(err, stdnet.ErrClosed) {
-+				return
-+			}
- 			fmt.Printf("Failed to read from UDP: %v\n", err)
- 			continue
- 		}
-@@ -49,6 +52,5 @@ func (server *Server) handleConnection(conn *net.UDPConn) {
- }
- 
- func (server *Server) Close() error {
--	server.accepting = false
- 	return server.conn.Close()
- }
-diff --git a/common/mux/writer.go b/common/mux/writer.go
---- a/common/mux/writer.go
-+++ b/common/mux/writer.go
-@@ -22,6 +22,9 @@ func (w *MutexWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
- 	return w.Writer.WriteMultiBuffer(mb)
- }
- 
-+// Interrupt the underlying pipe without waiting for a blocked write to release the mutex.
-+func (w *MutexWriter) Interrupt() { common.Interrupt(w.Writer) }
-+
- type Writer struct {
- 	dest         net.Destination
- 	writer       buf.Writer
-diff --git a/proxy/shadowsocks/server.go b/proxy/shadowsocks/server.go
-old mode 100644
-new mode 100755
-index 7c965b9..5d2ba49
---- a/proxy/shadowsocks/server.go
-+++ b/proxy/shadowsocks/server.go
-@@ -21,7 +21,13 @@ import (
- 	"github.com/xtls/xray-core/transport/internet/udp"
- )
- 
-+// Implemented by an embedding dispatcher that owns a managed user roster.
-+type udpAssociationTracker interface {
-+	RegisterShadowsocksUDP(context.Context, *protocol.MemoryUser, net.Conn) bool
++// Abort closes the underlying connection without a graceful peer notification.
++func Abort(conn net.Conn) error {
++	conn = TryUnwrapStatsConn(conn)
++	if c, ok := conn.(interface{ Abort() error }); ok {
++		return c.Abort()
++	}
++	if c, ok := conn.(interface{ SuppressCloseNotify() }); ok {
++		c.SuppressCloseNotify()
++	}
++	return conn.Close()
 +}
 +
- type Server struct {
-+	udpTracker    udpAssociationTracker
- 	config        *ServerConfig
- 	validator     *Validator
- 	policyManager policy.Manager
-@@ -50,7 +56,9 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
- 		cone:          ctx.Value("cone").(bool),
- 	}
- 
--	return s, nil
-+	return s, core.RequireFeatures(ctx, func(d routing.Dispatcher) {
-+		s.udpTracker, _ = d.(udpAssociationTracker)
-+	})
+ func TryUnwrapStatsConn(conn net.Conn) net.Conn {
+ 	if conn == nil {
+ 		return conn
+diff --git a/transport/internet/tls/config.go b/transport/internet/tls/config.go
+index 71bd6ce..f603533 100644
+--- a/transport/internet/tls/config.go
++++ b/transport/internet/tls/config.go
+@@ -95,10 +95,11 @@ func (c *Config) BuildCertificates() []*tls.Certificate {
  }
  
- // AddUser implements proxy.UserManager.AddUser().
-@@ -139,7 +147,11 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
- 			break
- 		}
+ func setupOcspTicker(entry *Certificate, callback func(isReloaded, isOcspstapling bool)) {
++	// Embedded credentials without an OCSP interval have nothing to refresh.
++	if entry.OneTimeLoading || (entry.OcspStapling == 0 && (entry.CertificatePath == "" || entry.KeyPath == "")) {
++		return
++	}
+ 	go func() {
+-		if entry.OneTimeLoading {
+-			return
+-		}
+ 		var isOcspstapling bool
+ 		hotReloadCertInterval := uint64(3600)
+ 		if entry.OcspStapling != 0 {
+diff --git a/transport/internet/udp/dispatcher.go b/transport/internet/udp/dispatcher.go
+index 963ce66..b74d25a 100644
+--- a/transport/internet/udp/dispatcher.go
++++ b/transport/internet/udp/dispatcher.go
+@@ -5,6 +5,7 @@ import (
+ 	goerrors "errors"
+ 	"io"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
  
--		for _, payload := range mpayload {
-+		for i, payload := range mpayload {
-+			if err := ctx.Err(); err != nil {
-+				buf.ReleaseMulti(mpayload[i:])
-+				return err
-+			}
- 			var request *protocol.RequestHeader
- 			var data *buf.Buffer
- 			var err error
-@@ -151,6 +163,10 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
- 			} else {
- 				request, data, err = DecodeUDPPacket(s.validator, payload)
- 				if err == nil {
-+					if s.udpTracker != nil && !s.udpTracker.RegisterShadowsocksUDP(ctx, request.User, conn) {
-+						buf.ReleaseMulti(mpayload[i:])
-+						return errors.New("UDP account is no longer active")
-+					}
- 					inbound.User = request.User
- 				}
- 			}
+ 	"github.com/xtls/xray-core/common"
+@@ -24,7 +25,7 @@ type connEntry struct {
+ 	link   *transport.Link
+ 	timer  *signal.ActivityTimer
+ 	cancel context.CancelFunc
+-	closed bool
++	closed atomic.Bool
+ }
+ 
+ func (c *connEntry) Close() error {
+@@ -33,10 +34,9 @@ func (c *connEntry) Close() error {
+ }
+ 
+ func (c *connEntry) terminate() {
+-	if c.closed {
++	if c.closed.Swap(true) {
+ 		panic("terminate called more than once")
+ 	}
+-	c.closed = true
+ 	c.cancel()
+ 	common.Interrupt(c.link.Reader)
+ 	common.Interrupt(c.link.Writer)
+@@ -77,7 +77,7 @@ func (v *Dispatcher) getInboundRay(ctx context.Context, dest net.Destination) (*
+ 	}
+ 
+ 	if v.conn != nil {
+-		if v.conn.closed {
++		if v.conn.closed.Load() {
+ 			v.conn = nil
+ 		} else {
+ 			return v.conn, nil
+diff --git a/transport/internet/websocket/connection.go b/transport/internet/websocket/connection.go
+index 4ce85df..e6ffd2f 100644
+--- a/transport/internet/websocket/connection.go
++++ b/transport/internet/websocket/connection.go
+@@ -1,6 +1,7 @@
+ package websocket
+ 
+ import (
++	"github.com/xtls/xray-core/transport/internet/stat"
+ 	"io"
+ 	"net"
+ 	"time"
+@@ -92,6 +93,8 @@ func (c *connection) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 	return err
+ }
+ 
++func (c *connection) Abort() error { return stat.Abort(c.conn.UnderlyingConn()) }
++
+ func (c *connection) Close() error {
+ 	var errs []interface{}
+ 	if err := c.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second*5)); err != nil {

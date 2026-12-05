@@ -532,7 +532,7 @@ func TestPanelRuleSetChunkedResponseLimit(t *testing.T) {
 		return client, 4096
 	}
 	defer sb.Stop()
-	err = sb.startOptions(n, testUsers, kernel.TLSCert{}, opts, policy)
+	err = sb.startOptions(context.Background(), n, testUsers, kernel.TLSCert{}, opts, policy)
 	if err == nil || !strings.Contains(err.Error(), "exceeds byte limit 4096") {
 		t.Fatalf("chunked download: %v", err)
 	}
@@ -708,11 +708,23 @@ func TestQueuedRoutingChangesKeepLatest(t *testing.T) {
 			}
 		}()
 	}
-	close(release)
+	cancelled := 0
 	for range 2 {
-		if e := <-done; e != nil {
-			t.Error(e)
+		select {
+		case e := <-done:
+			if errors.Is(e, context.Canceled) {
+				cancelled++
+			} else if e != nil {
+				t.Error(e)
+			}
+		case <-time.After(3 * time.Second):
+			close(release)
+			t.Fatal("new configuration waited for the superseded download")
 		}
+	}
+	close(release)
+	if cancelled != 1 {
+		t.Fatalf("superseded candidates: %d", cancelled)
 	}
 	readers.Wait()
 	if err := ruleEcho(live); err != nil {
@@ -720,6 +732,10 @@ func TestQueuedRoutingChangesKeepLatest(t *testing.T) {
 	}
 	ruleProbe(t, n, hits, "new.example", true)
 	ruleProbe(t, n, hits, "old.example", false)
+	// Only a committed generation can seed the offline restart.
+	if err := sb.Reload(&first, testUsers, kernel.TLSCert{}); err != nil {
+		t.Fatal(err)
+	}
 	sb.Stop()
 	sb.publicClient = func(timeout time.Duration, _ http.RoundTripper) *http.Client {
 		return download.Client(timeout, ruleRoundTrip(func(*http.Request) (*http.Response, error) { return nil, errors.New("offline") }))

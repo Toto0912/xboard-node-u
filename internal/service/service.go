@@ -72,12 +72,14 @@ type Service struct {
 	pullInterval        int           // seconds
 	wsReconcileInterval time.Duration // optional override for tests; default >= 10m
 
-	usersNeedsReapply bool       // lastUsers may be an unconfirmed target; only a fresh snapshot can clear this
-	configPending     bool       // A rejected or incompatible config cannot authorize new grants.
-	lastUserHash      string     // hash of user list for change detection
-	lastConfigHash    string     // hash of full config for change detection
-	pullBackoff       apiBackoff // backoff for panel pull failures
-	pushBackoff       apiBackoff // backoff for panel push failures
+	usersNeedsReapply    bool // lastUsers may be an unconfirmed target; only a fresh snapshot can clear this
+	recoveryConfigHash   string
+	invalidRosterPending bool
+	configPending        bool       // A rejected or incompatible config cannot authorize new grants.
+	lastUserHash         string     // hash of user list for change detection
+	lastConfigHash       string     // hash of full config for change detection
+	pullBackoff          apiBackoff // backoff for panel pull failures
+	pushBackoff          apiBackoff // backoff for panel push failures
 
 	// The service loop owns reportDone; the reporter closes it after restoring any unsent traffic.
 	reportDone <-chan struct{}
@@ -105,6 +107,7 @@ type Service struct {
 // pullResult carries the outcome of an async pullViaAPI back to the main goroutine.
 type kernelApplyResult struct {
 	applied         bool
+	preserved       bool             // candidate preparation left the running instance untouched
 	rolledBackUsers []model.UserSpec // non-nil only when rollback started this exact list
 }
 
@@ -176,6 +179,9 @@ func (s *Service) ValidateXrayHandoff(cfg *config.Config, spec *model.NodeSpec, 
 	case "vless", "vmess", "trojan":
 	default:
 		return fmt.Errorf("XHTTP is not available for %q", spec.Protocol)
+	}
+	if err := validateCandidateFields(cfg, xray.New(cfg.Kernel).Protocols(), spec); err != nil {
+		return err
 	}
 	certCfg := cfg.Cert
 	if spec.CertConfig != nil {
@@ -654,6 +660,7 @@ func (s *Service) drainWSStatus(ctx context.Context) {
 // - On reconnect: clear disconnect timestamp, REST poll to catch missed events.
 func (s *Service) handleWSStatus(ctx context.Context, status controlplane.StatusChange) {
 	if status.ConfigPending {
+		s.recoveryConfigHash = ""
 		s.holdConfigGrants()
 	}
 	if status.SawDisconnect || !status.Connected {
@@ -663,8 +670,9 @@ func (s *Service) handleWSStatus(ctx context.Context, status controlplane.Status
 		s.metricsMu.Lock()
 		s.wsDisconnectAt = time.Time{}
 		s.metricsMu.Unlock()
-		// Use nodeLog if available, otherwise core
-		if s.nodeLog != nil {
+		if status.ConfigPending {
+			nlog.Core().Warn("ws configuration pending")
+		} else if s.nodeLog != nil {
 			s.nodeLog.Info("ws connected")
 		} else {
 			nlog.Core().Info("ws connected")
@@ -739,6 +747,7 @@ func (s *Service) applyPushDiscovery(ctx context.Context, result pushDiscoveryRe
 func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 	switch event.Type {
 	case controlplane.EventConfigPending:
+		s.recoveryConfigHash = ""
 		s.configMutSeq++
 		s.holdConfigGrants()
 		s.requestWSResync(ctx, "configuration_pending")
@@ -747,8 +756,12 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 			return
 		}
 		newConfigHash := computeConfigHash(event.Config)
+		if s.machineMailbox == nil && s.configPending && s.lastConfigHash == newConfigHash && s.recoveryConfigHash == newConfigHash {
+			return // duplicate recovery notice while its authoritative poll is pending
+		}
 		s.configMutSeq++
 		if err := validateCandidateFields(s.cfg, s.kernel.Protocols(), event.Config); err != nil {
+			s.recoveryConfigHash = ""
 			s.holdConfigGrants()
 			nlog.Core().Warn("ws config validation failed, ignoring update", "error", err)
 			return
@@ -756,6 +769,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		// Advance generation even on hash equality so ABA WS coalescing (C0 -> C1 -> C0)
 		// still invalidates any in-flight REST snapshot carrying intermediate C1.
 		if newConfigHash == s.lastConfigHash {
+			s.reconcileRecoveredConfig(ctx, newConfigHash)
 			return
 		}
 		// Initialize nodeLog on first config
@@ -797,6 +811,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 			s.restoreCertOverrideRollback(prevCertCfg, prevLogLevel, prevPanelCertOverride)
 		} else {
 			s.cert.Commit()
+			s.reconcileRecoveredConfig(ctx, newConfigHash)
 			if s.source != nil {
 				if resetter, ok := s.source.(interface{ ResetConfigETag() }); ok {
 					resetter.ResetConfigETag()
@@ -1060,6 +1075,20 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		}
 	}
 
+	if s.invalidRosterPending && result.users != nil {
+		s.usersNeedsReapply = false
+		s.invalidRosterPending = false
+	}
+	invalidRoster := result.users != nil && s.invalidRoster(result.users)
+	if invalidRoster {
+		result.users = model.IntersectUsers(s.appliedState.Users, result.users)
+		result.userHash = computeUserHash(result.users)
+		result.commitUsers = nil
+		if !s.hasPendingForceResync() {
+			s.wsResyncWanted.Add(1)
+		}
+	}
+
 	// A no-body 304 says nothing about an uncommitted target. Keep potential
 	// new grants out of config reloads until a non-stale full response arrives.
 	target := s.safeUsersForRestart()
@@ -1110,7 +1139,10 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 					target, mailboxConflict = s.machineMailbox.ArbitrateUsers(target)
 					result.userHash = computeUserHash(target)
 				}
-				if change.rolledBackUsers != nil {
+				if change.preserved {
+					s.restoreUserState(s.appliedState.Users, computeUserHash(s.appliedState.Users))
+					usersOK = result.userHash == s.lastUserHash || s.applyUserUpdate(ctx, target, result.userHash)
+				} else if change.rolledBackUsers != nil {
 					s.restoreUserState(change.rolledBackUsers, computeUserHash(change.rolledBackUsers))
 					usersOK = result.userHash == s.lastUserHash || s.applyUserUpdate(ctx, target, result.userHash)
 				} else if s.kernel.IsRunning() {
@@ -1142,6 +1174,10 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 			s.configPending = false
 		}
 	}
+	if invalidRoster && usersOK {
+		s.invalidRosterPending = true
+		s.usersNeedsReapply = true
+	}
 	if !configStale && configOK && result.commitConfig != nil {
 		result.commitConfig()
 	}
@@ -1151,7 +1187,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	if s.machineMailbox != nil && appliedConfig != nil {
 		s.machineMailbox.SyncConfigBaseline(appliedConfig)
 	}
-	if result.forced && result.users != nil && !mailboxConflict && !configStale && !usersStale && configOK && usersOK {
+	if !invalidRoster && result.forced && result.users != nil && !mailboxConflict && !configStale && !usersStale && configOK && usersOK {
 		if result.resyncGen > s.wsResyncDone.Load() {
 			s.wsResyncDone.Store(result.resyncGen)
 		}
@@ -1172,7 +1208,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		s.staleImmediateRetries = 0
 		if !result.forced && s.hasPendingForceResync() {
 			immediateRetry = true
-		} else if result.forced && result.users != nil && configOK && usersOK && s.hasPendingForceResync() {
+		} else if !invalidRoster && result.forced && result.users != nil && configOK && usersOK && s.hasPendingForceResync() {
 			immediateRetry = true
 		}
 	}
@@ -1351,7 +1387,8 @@ func (s *Service) applyKernelWithTLS(nc *model.NodeSpec, users []model.UserSpec,
 			result.rolledBackUsers = cloneUsersNonNil(restored.Users)
 			return true
 		}
-		return errors.Is(err, kernel.ErrResourcePreparation)
+		result.preserved = !wasStopped && errors.Is(err, kernel.ErrResourcePreparation)
+		return result.preserved
 	}
 	activate := func() error {
 		if reload {
@@ -1456,6 +1493,13 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		return true
 	}
 
+	if s.invalidRoster(users) {
+		s.restrictPendingUsers(model.IntersectUsers(s.appliedState.Users, users))
+		if !s.hasPendingForceResync() {
+			s.wsResyncWanted.Add(1)
+		}
+		return false
+	}
 	s.appliedState.Users = s.stageUserState(users, newHash)
 	if s.lastConfig == nil {
 		return true // staged for the first config
@@ -1481,6 +1525,20 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 
 // Do not let a kernel implementation restore its own stale per-user cache
 // after a partial hot update. Only applyKernel's pruned snapshot can roll back.
+func (s *Service) invalidRoster(users []model.UserSpec) bool {
+	v, ok := s.kernel.(interface {
+		ValidateRoster(*model.NodeSpec, []model.UserSpec) error
+	})
+	if !ok || s.lastConfig == nil {
+		return false
+	}
+	if err := v.ValidateRoster(s.lastConfig, users); err != nil {
+		nlog.Core().Warn("roster validation failed", "error", err)
+		return true
+	}
+	return false
+}
+
 func (s *Service) rebuildUsers(users []model.UserSpec) bool {
 	if s.kernel.IsRunning() {
 		s.stopKernelInstance()
@@ -1539,7 +1597,19 @@ func (s *Service) restrictPendingUsers(target []model.UserSpec) {
 	s.appliedState.Users = safe
 }
 
+func (s *Service) reconcileRecoveredConfig(ctx context.Context, hash string) {
+	if s.machineMailbox != nil || !s.configPending || s.recoveryConfigHash == hash {
+		return
+	}
+	s.recoveryConfigHash = hash
+	s.pullBackoff.onSuccess()
+	s.requestWSResync(ctx, "configuration_recovered")
+}
+
 func (s *Service) holdConfigGrants() {
+	if !s.configPending {
+		s.recoveryConfigHash = ""
+	}
 	s.configPending = true
 	if !s.hasPendingForceResync() {
 		s.wsResyncWanted.Add(1)
@@ -1566,6 +1636,11 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			return
 		}
 		merged, updated := model.MergeUserDelta(s.lastUsers, deltaUsers)
+		if s.invalidRoster(merged) {
+			s.restrictPendingUsers(model.IntersectUsers(s.appliedState.Users, merged))
+			s.requestWSResync(ctx, "invalid_account")
+			return
+		}
 
 		if !s.kernel.IsRunning() {
 			s.appliedState.Users = s.stageUserState(merged, "")
@@ -2044,6 +2119,13 @@ func validateCandidateFields(cfg *config.Config, kcfgSupported []string, spec *m
 			return err
 		}
 	}
+	if cfgKernelType(cfg) == "xray" {
+		for _, r := range spec.Routes {
+			if r.Action == "resolve" {
+				return fmt.Errorf("DNS rule %d requires sing-box", r.ID)
+			}
+		}
+	}
 	if err := validateRuntimeCertConfig(spec); err != nil {
 		return err
 	}
@@ -2051,13 +2133,6 @@ func validateCandidateFields(cfg *config.Config, kcfgSupported []string, spec *m
 }
 
 func validateTLSRequirements(spec *model.NodeSpec, tls kernel.TLSCert, kernelType string) error {
-	if kernelType == "xray" {
-		for _, r := range spec.Routes {
-			if r.Action == "resolve" {
-				return fmt.Errorf("DNS rule %d requires sing-box", r.ID)
-			}
-		}
-	}
 	needsCert := false
 	switch spec.Protocol {
 	case "hysteria", "hysteria2", "tuic", "anytls":

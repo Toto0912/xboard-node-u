@@ -18,7 +18,7 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 )
 
-func startRosterFixture(t *testing.T, kind, proto string) (*Service, *model.NodeSpec, []model.UserSpec) {
+func startRosterFixture(t *testing.T, kind, proto string, customFile ...string) (*Service, *model.NodeSpec, []model.UserSpec) {
 	t.Helper()
 	port, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -27,6 +27,9 @@ func startRosterFixture(t *testing.T, kind, proto string) (*Service, *model.Node
 	n := &model.NodeSpec{Protocol: proto, ListenIP: "127.0.0.1", ServerPort: port.Addr().(*net.TCPAddr).Port}
 	port.Close()
 	cfg := &config.Config{Kernel: config.KernelConfig{Type: kind, ConfigDir: t.TempDir(), LogLevel: "error"}}
+	if len(customFile) > 0 {
+		cfg.Kernel.CustomConfig = customFile[0]
+	}
 	if kind == "xray" {
 		n.Cipher = "aes-128-gcm"
 		n.CustomRoutes = []map[string]any{{"type": "field", "ip": []string{"127.0.0.1/32"}, "outboundTag": "direct"}}

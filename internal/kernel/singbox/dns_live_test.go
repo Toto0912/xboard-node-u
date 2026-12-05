@@ -358,8 +358,11 @@ func TestDNSExchangeAcrossRuleRetirement(t *testing.T) {
 				}
 				select {
 				case e := <-swapped:
-					t.Fatalf("retired held exchange prematurely: %v", e)
-				default:
+					if e != nil {
+						t.Fatal(e)
+					}
+				case <-ctx.Done():
+					t.Fatal("publication waited for a held exchange")
 				}
 				if cancelQuery {
 					finish()
@@ -375,14 +378,7 @@ func TestDNSExchangeAcrossRuleRetirement(t *testing.T) {
 					t.Fatal("held exchange did not finish")
 				}
 				unblock()
-				select {
-				case e := <-swapped:
-					if e != nil {
-						t.Fatal(e)
-					}
-				case <-ctx.Done():
-					t.Fatal("generation not released")
-				}
+
 				if calls.Load() != 1 || oldCalls.Load() != 1 || fallbackOld.Load() != 0 || fallbackNew.Load() == 0 {
 					t.Fatalf("callbacks=%d gate=%d fallback old=%d new=%d", calls.Load(), oldCalls.Load(), fallbackOld.Load(), fallbackNew.Load())
 				}

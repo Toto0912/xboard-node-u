@@ -93,6 +93,21 @@ func New(cfg config.KernelConfig) *Xray {
 	}
 }
 
+// ValidateRoster checks native account syntax before changing a live listener.
+func (x *Xray) ValidateRoster(n *model.NodeSpec, users []model.UserSpec) error {
+	for _, u := range users {
+		if u.UUID == "" {
+			return fmt.Errorf("empty credential for user %d", u.ID)
+		}
+		if n.Protocol == "vmess" || n.Protocol == "vless" {
+			if _, err := uuid.ParseString(u.UUID); err != nil {
+				return fmt.Errorf("invalid %s credential for user %d", strings.ToUpper(n.Protocol), u.ID)
+			}
+		}
+	}
+	return nil
+}
+
 func (x *Xray) Name() string { return "xray" }
 
 func (x *Xray) Capabilities() kernel.Capabilities {
@@ -126,17 +141,18 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 
 func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	// ── Phase 1: Build config (no shared state) ─────────────────────────
-	pbConfig, err := parseConfig(x.resourceCtx, x.cfg, nodeConfig, users, tls, false)
-	if err != nil {
-		// Native UUID parse errors echo the input. Report only the panel ID.
-		if nodeConfig.Protocol == "vless" {
-			for _, user := range users {
-				if _, parseErr := uuid.ParseString(user.UUID); parseErr != nil {
-					return fmt.Errorf("invalid VLESS credential for user %d", user.ID)
-				}
-			}
+	prepareError := func(err error) error {
+		if x.IsRunning() {
+			return errors.Join(kernel.ErrResourcePreparation, err)
 		}
 		return err
+	}
+	if err := x.ValidateRoster(nodeConfig, users); err != nil {
+		return prepareError(err)
+	}
+	pbConfig, err := parseConfig(x.resourceCtx, x.cfg, nodeConfig, users, tls, false)
+	if err != nil {
+		return prepareError(err)
 	}
 
 	// ── Phase 2: Create instance (global lock for LD capture) ───────────
@@ -147,17 +163,17 @@ func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 	ld := globalLimitDispatcher.Load()
 	xrayCreationMu.Unlock()
 	if err != nil {
-		return fmt.Errorf("create xray: %w", err)
+		return prepareError(fmt.Errorf("create xray: %w", err))
 	}
 
 	if ld != nil {
 		ld.managedTag = nodeConfig.Protocol + "-in"
 		ld.userPolicy = &x.userPolicy
-		if nodeConfig.Protocol == "vless" || (nodeConfig.Protocol == "shadowsocks" && !strings.HasPrefix(nodeConfig.Cipher, "2022-")) {
+		if slices.Contains([]string{"vless", "vmess", "trojan", "shadowsocks", "hysteria"}, nodeConfig.Protocol) {
 			um, err := instanceUserManager(inst, ld.managedTag)
 			if err != nil {
 				inst.Close()
-				return fmt.Errorf("read initial inbound accounts: %w", err)
+				return prepareError(fmt.Errorf("read initial inbound accounts: %w", err))
 			}
 			ld.accounts = make(map[string]protocol.Account, len(users))
 			ld.publishAccounts(um.GetUsers(context.Background()))
@@ -182,6 +198,7 @@ func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 			if restoreErr := x.startLocked(previousNode, allowed, previousTLS); restoreErr != nil {
 				return fmt.Errorf("restart failed: %v; restore previous config: %w", err, restoreErr)
 			}
+			return &kernel.RestoredError{Cause: err, Users: allowed}
 		}
 		return err
 	}
@@ -191,7 +208,7 @@ func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 	x.instance = inst
 	x.sessions = sessions
 	x.limitDispatcher = ld
-	x.users = users
+	x.users = slices.Clone(users)
 	x.nodeConfig = nodeConfig
 	x.tls = tls
 	x.protocol = nodeConfig.Protocol
@@ -217,12 +234,16 @@ func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	x.lifecycleMu.Lock()
 	defer x.lifecycleMu.Unlock()
+	if len(users) == 0 {
+		x.stopLocked()
+		return nil
+	}
 	newHash := kernel.ComputeHash(nodeConfig, users)
 
 	x.mu.Lock()
-	same := !x.nativeUsersDirty && x.lastKernelHash == newHash && tlsEqual(x.tls, tls)
+	same := x.instance != nil && !x.nativeUsersDirty && x.lastKernelHash == newHash && tlsEqual(x.tls, tls)
 	if same {
-		x.users = users
+		x.users = slices.Clone(users)
 		x.mu.Unlock()
 		x.updateDispatcherLimits(users)
 		x.updateBandwidthLimits(users)
@@ -465,13 +486,15 @@ func (x *Xray) updateUsersLocked(users []model.UserSpec) (added, removed int, er
 		x.mu.Unlock()
 		return 0, 0, fmt.Errorf("not running")
 	}
+	if len(users) == 0 {
+		removed := len(x.users)
+		x.mu.Unlock()
+		x.stopLocked()
+		return 0, removed, nil
+	}
 	if x.nativeUsersDirty {
 		nc, tls := x.nodeConfig, x.tls
 		x.mu.Unlock()
-		if len(users) == 0 {
-			x.stopLocked()
-			return 0, 0, nil
-		}
 		return 0, 0, x.startLocked(nc, users, tls)
 	}
 	toAdd, toRemove := kernel.UserDiff(x.users, users)
@@ -479,7 +502,7 @@ func (x *Xray) updateUsersLocked(users []model.UserSpec) (added, removed int, er
 
 	if added == 0 && removed == 0 {
 		// Only limits changed — update dispatcher without restart.
-		x.users = users
+		x.users = slices.Clone(users)
 		x.mu.Unlock()
 		x.updateDispatcherLimits(users)
 		x.updateBandwidthLimits(users)
@@ -516,7 +539,7 @@ func (x *Xray) updateUsersLocked(users []model.UserSpec) (added, removed int, er
 	}
 
 	x.mu.Lock()
-	x.users = users
+	x.users = slices.Clone(users)
 	x.lastKernelHash = kernel.ComputeHash(x.nodeConfig, users)
 	x.mu.Unlock()
 	x.updateDispatcherLimits(users)
@@ -539,7 +562,7 @@ func (x *Xray) retireAccounts(users []model.UserSpec) error {
 func (x *Xray) incompleteUserUpdate(err error) error {
 	x.nativeUsersDirty = true
 	// Protocols without a credential gate cannot isolate a partial install.
-	if x.limitDispatcher == nil || x.limitDispatcher.accounts == nil {
+	if x.limitDispatcher == nil || x.limitDispatcher.accounts == nil || (x.protocol != "vless" && (x.protocol != "shadowsocks" || strings.HasPrefix(x.nodeConfig.Cipher, "2022-"))) {
 		x.stopLocked()
 	}
 	return errors.Join(kernel.ErrRosterReconciliation, err)
@@ -627,6 +650,9 @@ func instanceUserManager(inst *xrayCore.Instance, tag string) (xrayProxy.UserMan
 // toMemoryUser converts a model.UserSpec into an xray protocol.MemoryUser for the
 // given protocol. Each protocol needs a different Account type.
 func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol.MemoryUser, error) {
+	if u.UUID == "" {
+		return nil, fmt.Errorf("empty %s credential for user %d", proto, u.ID)
+	}
 	email := userEmail(u.ID)
 	mu := &protocol.MemoryUser{Email: email, Level: 0}
 
@@ -640,7 +666,7 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 	case "vmess":
 		id, err := uuid.ParseString(u.UUID)
 		if err != nil {
-			return nil, fmt.Errorf("parse vmess UUID: %w", err)
+			return nil, fmt.Errorf("invalid VMess credential for user %d", u.ID)
 		}
 		mu.Account = &vmess.MemoryAccount{
 			ID:       protocol.NewID(id),
@@ -650,7 +676,7 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 	case "vless":
 		id, err := uuid.ParseString(u.UUID)
 		if err != nil {
-			return nil, fmt.Errorf("parse vless UUID: %w", err)
+			return nil, fmt.Errorf("invalid VLESS credential for user %d", u.ID)
 		}
 		account := &vless.MemoryAccount{
 			ID:         protocol.NewID(id),

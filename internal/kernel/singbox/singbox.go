@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	box "github.com/sagernet/sing-box"
@@ -48,10 +49,14 @@ type SingBox struct {
 	ruleSetTimeout time.Duration
 	publicClient   func(time.Duration, http.RoundTripper) *http.Client
 
-	mu     sync.RWMutex
-	box    *box.Box
-	ctx    context.Context
-	cancel context.CancelFunc
+	candidateMu       sync.Mutex
+	cancelPreparation context.CancelFunc
+	running           atomic.Bool
+	statusTracker     atomic.Pointer[ConnTracker]
+	mu                sync.RWMutex
+	box               *box.Box
+	ctx               context.Context
+	cancel            context.CancelFunc
 
 	users      []model.UserSpec
 	nodeConfig *model.NodeSpec
@@ -109,22 +114,35 @@ func (s *SingBox) Protocols() []string {
 	}
 }
 
+func (s *SingBox) nextCandidate() (context.Context, context.CancelFunc) {
+	s.candidateMu.Lock()
+	defer s.candidateMu.Unlock()
+	if s.cancelPreparation != nil {
+		s.cancelPreparation()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancelPreparation = cancel
+	return ctx, cancel
+}
+
 func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	ctx, cancel := s.nextCandidate()
+	defer cancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.box != nil {
-		return s.reloadLocked(nodeConfig, users, tls)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return s.startLocked(nodeConfig, users, tls)
-}
+	if s.box != nil {
+		return s.reloadCandidate(ctx, nodeConfig, users, tls)
+	}
 
-func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	opts, err := s.effectiveOptions(include.Context(context.Background()), nodeConfig, users, tls)
 	if err != nil {
 		return err
 	}
-	return s.startOptions(nodeConfig, users, tls, opts, s.downloadPolicy(nodeConfig, opts))
+	return s.startOptions(ctx, nodeConfig, users, tls, opts, s.downloadPolicy(nodeConfig, opts))
 }
 
 func parseOptions(ctx context.Context, cfg M) (option.Options, error) {
@@ -139,13 +157,15 @@ func parseOptions(ctx context.Context, cfg M) (option.Options, error) {
 	return opts, nil
 }
 
-func (s *SingBox) startOptions(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert, opts option.Options, policy *rule.RemoteDownloadPolicy) error {
+func (s *SingBox) startOptions(startup context.Context, nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert, opts option.Options, policy *rule.RemoteDownloadPolicy) error {
 	if opts.Experimental != nil && opts.Experimental.CacheFile != nil && opts.Experimental.CacheFile.Enabled && opts.Experimental.CacheFile.Path != "" {
 		if err := os.MkdirAll(filepath.Dir(opts.Experimental.CacheFile.Path), 0755); err != nil {
 			return fmt.Errorf("create cache_file directory: %w", err)
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	stopStartup := context.AfterFunc(startup, cancel)
+	defer stopStartup()
 	ctx = include.Context(ctx)
 	ctx = service.ContextWith(ctx, policy)
 
@@ -161,6 +181,7 @@ func (s *SingBox) startOptions(nodeConfig *model.NodeSpec, users []model.UserSpe
 	// Preserve cumulative counters across configuration reloads.
 	if s.connTracker == nil {
 		s.connTracker = NewConnTracker(0)
+		s.statusTracker.Store(s.connTracker)
 	}
 	s.connTracker.userPolicy.Store(s.userPolicy)
 	setTrackerUsers(s.connTracker, nodeConfig.Protocol, users)
@@ -179,9 +200,15 @@ func (s *SingBox) startOptions(nodeConfig *model.NodeSpec, users []model.UserSpe
 		cancel()
 		return fmt.Errorf("start sing-box: %w", err)
 	}
+	if !stopStartup() || startup.Err() != nil {
+		cancel()
+		instance.Close()
+		return startup.Err()
+	}
 	policy.Commit(service.FromContext[adapter.CacheFile](ctx), boxlog.NewNOPFactory().Logger())
 	s.activeOptions = opts
 	s.box = instance
+	s.running.Store(true)
 	s.ctx = ctx
 	s.cancel = cancel
 	s.users = users
@@ -195,12 +222,18 @@ func (s *SingBox) startOptions(nodeConfig *model.NodeSpec, users []model.UserSpe
 // Reload rebuilds the box when node configuration changes. User-only changes
 // use UpdateUsers and keep existing connections and listeners alive.
 func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	ctx, cancel := s.nextCandidate()
+	defer cancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.reloadLocked(nodeConfig, users, tls)
+	return s.reloadCandidate(ctx, nodeConfig, users, tls)
 }
 
 func (s *SingBox) reloadLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	return s.reloadCandidate(s.resourceCtx, nodeConfig, users, tls)
+}
+
+func (s *SingBox) reloadCandidate(ctx context.Context, nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	if s.box == nil {
 		return fmt.Errorf("not running")
 	}
@@ -212,17 +245,36 @@ func (s *SingBox) reloadLocked(nodeConfig *model.NodeSpec, users []model.UserSpe
 	policy := s.downloadPolicy(nodeConfig, opts)
 	added, removed := kernel.UserDiff(s.users, users)
 	hot := len(added) == 0 && len(removed) == 0 && routeOnly(s.activeOptions, opts, s.cfg.ConfigDir) && reflect.DeepEqual(s.tls, tls)
-	if hot {
-		if err := s.openRoutingCache(opts); err != nil {
+	if err := s.openRoutingCache(opts); err != nil {
+		return fmt.Errorf("%w: %w", kernel.ErrResourcePreparation, err)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(s.resourceCtx, cancel)
+	defer stop()
+	router := s.box.Router().(*nativeRoute.Router)
+	oldUpdater := router.CurrentRuleSetUpdater()
+	if oldUpdater != nil && policy != nil {
+		stopObserving := oldUpdater.ObserveRefreshes(policy)
+		defer stopObserving()
+	}
+	if err := s.prepareRemoteSets(ctx, opts, policy); err != nil {
+		return fmt.Errorf("%w: %w", kernel.ErrResourcePreparation, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", kernel.ErrResourcePreparation, err)
+	}
+	var validateFinalRules bool
+	if oldUpdater != nil && policy != nil {
+		oldUpdater.Pause()
+		defer oldUpdater.Start()
+		validateFinalRules, err = policy.ReconcilePrepared(s.routingCache(opts))
+		if err != nil {
 			return fmt.Errorf("%w: %w", kernel.ErrResourcePreparation, err)
 		}
 	}
-	if err := s.prepareRemoteSets(nodeConfig, opts, policy); err != nil {
-		return fmt.Errorf("%w: %w", kernel.ErrResourcePreparation, err)
-	}
 	if hot {
-		router := service.FromContext[adapter.Router](s.ctx).(*nativeRoute.Router)
-		if err := router.ReplaceRouting(s.resourceCtx, *opts.Route, policy, s.routingCache(opts)); err == nil {
+		if err := router.ReplaceRouting(ctx, *opts.Route, policy, s.routingCache(opts)); err == nil {
 			s.activeOptions = opts
 			s.users = users
 			s.nodeConfig = nodeConfig
@@ -233,11 +285,34 @@ func (s *SingBox) reloadLocked(nodeConfig *model.NodeSpec, users []model.UserSpe
 			return fmt.Errorf("%w: %w", kernel.ErrResourcePreparation, err)
 		}
 	}
+	if validateFinalRules {
+		// Revalidate the new contents against the full candidate DNS and route
+		// configuration before giving up the live listeners.
+		env := resourceEnvironment(opts)
+		env.Route = opts.Route
+		probe, err := box.New(box.Options{Context: service.ContextWith(include.Context(ctx), policy), Options: env})
+		if err == nil {
+			err = probe.PreStart()
+			if err == nil {
+				err = probe.Router().(*nativeRoute.Router).ValidateRuleActions()
+			}
+			probe.Close()
+		}
+		if err != nil {
+			return fmt.Errorf("%w: validate refreshed rules: %w", kernel.ErrResourcePreparation, err)
+		}
+	}
 	nlog.Core().Info("sing-box: full reload for listener, accounts, DNS, outbound or platform configuration change")
 	previous := s.activeOptions
 	oldNode, oldUsers, oldTLS := s.nodeConfig, s.users, s.tls
+	rollbackPolicy := s.downloadPolicy(oldNode, previous)
+	if rollbackPolicy != nil && oldUpdater != nil {
+		// The candidate may remove every remote rule, including the last one.
+		oldUpdater.Pause()
+		oldUpdater.CopyConfirmedTo(rollbackPolicy)
+	}
 	s.stop()
-	if err := s.startOptions(nodeConfig, users, tls, opts, policy); err != nil {
+	if err := s.startOptions(ctx, nodeConfig, users, tls, opts, policy); err != nil {
 		allowed := model.IntersectUsers(oldUsers, users)
 		if len(allowed) == 0 {
 			return err
@@ -247,7 +322,7 @@ func (s *SingBox) reloadLocked(nodeConfig *model.NodeSpec, users []model.UserSpe
 		accounts, rollbackErr := parseOptions(include.Context(context.Background()), M{"inbounds": []M{buildInbound(oldNode, allowed, oldTLS)}})
 		if rollbackErr == nil {
 			previous.Inbounds = accounts.Inbounds
-			rollbackErr = s.startOptions(oldNode, allowed, oldTLS, previous, s.downloadPolicy(oldNode, previous))
+			rollbackErr = s.startOptions(s.resourceCtx, oldNode, allowed, oldTLS, previous, rollbackPolicy)
 		}
 		if rollbackErr != nil {
 			return fmt.Errorf("reload: %v; restore previous config: %w", err, rollbackErr)
@@ -294,6 +369,8 @@ func (t *scopedTracker) TrackSession(conn io.Closer, onClose N.CloseHandlerFunc)
 }
 
 func (s *SingBox) Stop() {
+	_, cancel := s.nextCandidate()
+	cancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stop()
@@ -317,22 +394,18 @@ func (s *SingBox) stop() {
 		s.cacheScope = nil
 		s.lazyCache = nil
 	}
+	s.running.Store(false)
 	s.box = nil
 	s.ctx = nil
 }
 
 func (s *SingBox) IsRunning() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.box != nil
+	return s.running.Load()
 }
 
 // connTrackerLocked returns the connTracker under a read-optimised lock.
 func (s *SingBox) connTrackerSafe() *ConnTracker {
-	s.mu.Lock()
-	ct := s.connTracker
-	s.mu.Unlock()
-	return ct
+	return s.statusTracker.Load()
 }
 
 // SetSpeedLimitFunc configures per-user bandwidth throttling.

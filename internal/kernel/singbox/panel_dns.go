@@ -41,13 +41,21 @@ func installPanelResolvers(cfg M) {
 		used[tag] = true
 		return tag
 	}
-	var resolvers, ordinary []M
+	var ordered, addressRules []M
 	byAddr := map[netip.AddrPort]string{}
 	var addresses []netip.AddrPort
 	for _, match := range rules {
 		value, ok := match["xboard_resolver"].(string)
 		if !ok {
-			ordinary = append(ordinary, match)
+			ordered = append(ordered, match)
+			// Repeat only terminal decisions. A sniff, explicit resolve or route-options
+			// action must run at its configured position exactly once.
+			switch match["action"] {
+			case nil, "route", "reject":
+				if destinationAddressRule(match) {
+					addressRules = append(addressRules, match)
+				}
+			}
 			continue
 		}
 		delete(match, "xboard_resolver")
@@ -74,20 +82,38 @@ func installPanelResolvers(cfg M) {
 			byAddr[addr] = tag
 			addresses = append(addresses, addr)
 		}
-		resolvers = append(resolvers, M{"type": "logical", "mode": "and", "rules": []M{match, {"ip_cidr": []string{"0.0.0.0/0", "::/0"}, "invert": true}}, "action": "resolve", "server": tag, "timeout": "3s"})
+		ordered = append(ordered, M{"type": "logical", "mode": "and", "rules": []M{match, {"ip_cidr": []string{"0.0.0.0/0", "::/0"}, "invert": true}}, "action": "resolve", "server": tag, "timeout": "3s"})
+		// Earlier address rules must also see the addresses produced by this resolver.
+		ordered = append(ordered, addressRules...)
 	}
-	if len(resolvers) > 0 {
+	if len(addresses) > 0 {
 		slices.SortFunc(addresses, netip.AddrPort.Compare)
 		for _, addr := range addresses {
 			servers = append(servers, M{"type": "udp", "tag": byAddr[addr], "server": addr.Addr().String(), "server_port": int(addr.Port())})
 		}
 		dns["servers"] = servers
 		cfg["dns"] = dns
-		route["rules"] = slices.Concat(resolvers, ordinary)
+		route["rules"] = ordered
 	}
 }
 
+// Revisit destination matchers after DNS, preserving their original priority.
+func destinationAddressRule(rule M) bool {
+	for _, key := range []string{"ip_cidr", "ip_is_private", "ip_version", "rule_set"} {
+		if _, ok := rule[key]; ok {
+			return true
+		}
+	}
+	for _, child := range kernel.MergeAppendList(nil, rule["rules"]) {
+		if destinationAddressRule(child) {
+			return true
+		}
+	}
+	return false
+}
+
 func resolverAddress(value string) (netip.AddrPort, error) {
+	value = strings.TrimSpace(value)
 	addr, err := netip.ParseAddrPort(value)
 	if ip, e := netip.ParseAddr(value); e == nil {
 		addr = netip.AddrPortFrom(ip, 53)

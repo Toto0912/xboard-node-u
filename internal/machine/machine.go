@@ -601,8 +601,8 @@ func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 		}
 		return
 	}
-	if event.Type == panel.WSEventSyncConfig && event.Config != nil && kcfg.Type == "singbox" {
-		if model.ResolveKernelForTransport(event.Config.Network, kcfg.Type) != kcfg.Type {
+	if event.Type == panel.WSEventConfigPending || (event.Type == panel.WSEventSyncConfig && event.Config != nil && kcfg.Type == "singbox") {
+		if event.Type == panel.WSEventSyncConfig && model.ResolveKernelForTransport(event.Config.Network, kcfg.Type) != kcfg.Type {
 			mailbox.Apply(controlplane.Event{Type: controlplane.EventKernelCheckPending})
 			o.noteKernelHint(nodeID, mailbox, event.Config)
 			return

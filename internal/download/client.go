@@ -13,11 +13,20 @@ func (t httpsTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.URL.Scheme != "https" {
 		return nil, errors.New("download requires HTTPS")
 	}
-	base := t.base
-	if base == nil {
-		base = http.DefaultTransport
+	return t.transport().RoundTrip(req)
+}
+
+func (t httpsTransport) transport() http.RoundTripper {
+	if t.base != nil {
+		return t.base
 	}
-	return base.RoundTrip(req)
+	return http.DefaultTransport
+}
+
+func (t httpsTransport) CloseIdleConnections() {
+	if closer, ok := t.transport().(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
 }
 
 func Client(timeout time.Duration, base http.RoundTripper) *http.Client {

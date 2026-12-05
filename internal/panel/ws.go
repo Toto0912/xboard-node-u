@@ -383,12 +383,16 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 	switch msg.Event {
 	case WSEventConfigPending:
 		var notice struct {
-			NodeID int `json:"node_id"`
+			NodeID json.RawMessage `json:"node_id"`
 		}
-		if json.Unmarshal(msg.Data, &notice) != nil {
+		if len(msg.Data) > 0 && json.Unmarshal(msg.Data, &notice) != nil {
 			return
 		}
-		event.NodeID = notice.NodeID
+		id, valid := configNodeID(notice.NodeID)
+		if !valid {
+			return
+		}
+		event.NodeID = id
 	case WSEventSyncConfig:
 		nlog.Core().Debug("ws sync config event received")
 		var envelope struct {

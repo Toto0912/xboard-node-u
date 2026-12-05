@@ -46,7 +46,6 @@ func newSwitchBoundaryNode(t *testing.T, localOutbound bool, pullSeconds int) *s
 			Protocol: "vless", Network: "tcp", ListenIP: "127.0.0.1", ServerPort: ln.Addr().(*net.TCPAddr).Port,
 		},
 	}
-	ln.Close()
 	f.bound.Store(true)
 	f.userReply.Store(`{"users":[{"id":1,"uuid":"11111111-1111-1111-1111-111111111111"}]}`)
 	f.respond.Store(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -81,6 +80,8 @@ func newSwitchBoundaryNode(t *testing.T, localOutbound bool, pullSeconds int) *s
 	var cancel context.CancelFunc
 	f.ctx, cancel = context.WithCancel(context.Background())
 	t.Cleanup(func() { cancel(); f.stopChildren() })
+	// Reserve the node port while the HTTP fixture binds its own listener.
+	ln.Close()
 	f.rediscover(f.ctx)
 	deadline := time.Now().Add(5 * time.Second)
 	for {

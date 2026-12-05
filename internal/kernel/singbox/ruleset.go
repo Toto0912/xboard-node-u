@@ -3,6 +3,7 @@ package singbox
 import (
 	"context"
 	"fmt"
+	"golang.org/x/sync/errgroup"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -55,7 +56,7 @@ func (s *SingBox) downloadPolicy(node *model.NodeSpec, opts option.Options) *rul
 	if !hasRemoteSets(opts) {
 		return nil
 	}
-	return &rule.RemoteDownloadPolicy{Context: s.resourceCtx, Client: func(tag, url string, transport http.RoundTripper) (*http.Client, int64) {
+	return &rule.RemoteDownloadPolicy{Ready: make(chan struct{}), Context: s.resourceCtx, Client: func(tag, url string, transport http.RoundTripper) (*http.Client, int64) {
 		source, managed := tags[tag]
 		const maxBytes = 256 << 20
 		if (managed && url == source) || strings.HasPrefix(strings.ToLower(url), "https:") {
@@ -66,11 +67,11 @@ func (s *SingBox) downloadPolicy(node *model.NodeSpec, opts option.Options) *rul
 	}}
 }
 
-func (s *SingBox) prepareRemoteSets(node *model.NodeSpec, opts option.Options, policy *rule.RemoteDownloadPolicy) error {
+func (s *SingBox) prepareRemoteSets(parent context.Context, opts option.Options, policy *rule.RemoteDownloadPolicy) error {
 	if policy == nil || opts.Route == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(s.resourceCtx, s.ruleSetTimeout)
+	ctx, cancel := context.WithTimeout(parent, s.ruleSetTimeout)
 	defer cancel()
 	oldEnv, newEnv := resourceEnvironment(s.activeOptions), resourceEnvironment(opts)
 	if !reflect.DeepEqual(oldEnv, newEnv) {
@@ -91,21 +92,29 @@ func (s *SingBox) prepareRemoteSets(node *model.NodeSpec, opts option.Options, p
 	probeCtx = service.ContextWith[adapter.CacheFile](probeCtx, s.routingCache(opts))
 	start := adapter.NewHTTPStartContext()
 	defer start.Close()
+	group, runCtx := errgroup.WithContext(ctx)
+	group.SetLimit(4)
 	for _, set := range opts.Route.RuleSet {
 		if set.Type != C.RuleSetTypeRemote {
 			continue
 		}
 		for _, tag := range set.Tag {
-			probe, err := rule.NewRemoteRuleSet(probeCtx, log.NewNOPFactory().Logger(), tag, set)
-			if err != nil {
-				return err
-			}
-			if err = policy.Prepare(ctx, probe, start); err != nil {
-				return fmt.Errorf("prepare rule-set %s: %w", tag, err)
-			}
+			group.Go(func() error {
+				if err := runCtx.Err(); err != nil {
+					return err
+				}
+				probe, err := rule.NewRemoteRuleSet(probeCtx, log.NewNOPFactory().Logger(), tag, set)
+				if err != nil {
+					return err
+				}
+				if err := policy.Prepare(runCtx, probe, start); err != nil {
+					return fmt.Errorf("prepare rule-set %s: %w", tag, err)
+				}
+				return nil
+			})
 		}
 	}
-	return nil
+	return group.Wait()
 }
 
 func hasRemoteSets(opts option.Options) bool {

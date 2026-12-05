@@ -4,17 +4,20 @@ import (
 	"context"
 	"errors"
 	"github.com/cedar2025/xboard-node/internal/kernel"
+	"github.com/xtls/xray-core/transport/internet/stat"
 	stdnet "net"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cedar2025/xboard-node/internal/model"
 	xrayDispatcher "github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
@@ -76,6 +79,7 @@ type LimitDispatcher struct {
 	// A non-nil map gates dispatch on the account authenticated by the inbound.
 	accounts map[string]protocol.Account
 
+	muxOwners  map[string]*mux.XUDPRegistry
 	managedTag string
 	userPolicy *atomic.Pointer[kernel.UserPolicy]
 	connCount  atomic.Int64 // total active connections tracked by dispatcher
@@ -223,10 +227,35 @@ func (d *LimitDispatcher) RegisterShadowsocksUDP(ctx context.Context, user *prot
 
 type sessionGroup struct{ conns map[net.Conn]struct{} }
 
-func (d *LimitDispatcher) registerManagedSession(ctx context.Context, user *protocol.MemoryUser, conn net.Conn) bool {
-	email := user.Email
+func (d *LimitDispatcher) MuxRegistry(ctx context.Context) (*mux.XUDPRegistry, bool) {
+	si := session.InboundFromContext(ctx)
+	if si == nil || d.managedTag == "" || si.Tag != d.managedTag || d.accounts == nil {
+		return nil, true
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if si.User == nil || !d.registerLocked(ctx, si.User, si.Conn) {
+		return nil, false
+	}
+	if d.muxOwners == nil {
+		d.muxOwners = make(map[string]*mux.XUDPRegistry)
+	}
+	reg := d.muxOwners[si.User.Email]
+	if reg == nil {
+		reg = mux.NewXUDPRegistry()
+		d.muxOwners[si.User.Email] = reg
+	}
+	return reg, true
+}
+
+func (d *LimitDispatcher) registerManagedSession(ctx context.Context, user *protocol.MemoryUser, conn net.Conn) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.registerLocked(ctx, user, conn)
+}
+
+func (d *LimitDispatcher) registerLocked(ctx context.Context, user *protocol.MemoryUser, conn net.Conn) bool {
+	email := user.Email
 	if d.emailToUID != nil && d.emailToUID[email] == 0 {
 		return false
 	}
@@ -274,9 +303,14 @@ func (d *LimitDispatcher) retireAccounts(users []model.UserSpec) error {
 		conn  net.Conn
 	}
 	var closing []handle
+	var registries []*mux.XUDPRegistry
 	for _, u := range users {
 		email := userEmail(u.ID)
 		delete(d.accounts, email)
+		if owned := d.muxOwners[email]; owned != nil {
+			delete(d.muxOwners, email)
+			registries = append(registries, owned)
+		}
 		if group := d.managedSessions[email]; group != nil {
 			delete(d.managedSessions, email)
 			for conn := range group.conns {
@@ -285,20 +319,62 @@ func (d *LimitDispatcher) retireAccounts(users []model.UserSpec) error {
 		}
 	}
 	d.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
 	var failures []error
-	for _, h := range closing {
-		if err := h.conn.Close(); err != nil && !errors.Is(err, stdnet.ErrClosed) {
+	for _, owned := range registries {
+		if err := owned.Retire(ctx); err != nil {
 			failures = append(failures, err)
-			// Keep a failed close independent of the old context's delayed cleanup.
-			d.mu.Lock()
+		}
+	}
+	if len(closing) == 0 {
+		return errors.Join(failures...)
+	}
+	type outcome struct {
+		index int
+		err   error
+	}
+	results := make(chan outcome, len(closing))
+	var cursor atomic.Int64
+	for range min(16, len(closing)) {
+		go func() {
+			for ctx.Err() == nil {
+				i := int(cursor.Add(1)) - 1
+				if i >= len(closing) {
+					return
+				}
+				results <- outcome{i, stat.Abort(closing[i].conn)}
+			}
+		}()
+	}
+wait:
+	for range closing {
+		select {
+		case result := <-results:
+			if result.err == nil || errors.Is(result.err, stdnet.ErrClosed) {
+				closing[result.index].conn = nil
+			} else {
+				failures = append(failures, result.err)
+			}
+		case <-ctx.Done():
+			failures = append(failures, ctx.Err())
+			break wait
+		}
+	}
+	if len(failures) != 0 {
+		d.mu.Lock()
+		for _, h := range closing {
+			if h.conn == nil {
+				continue
+			}
 			group := d.managedSessions[h.email]
 			if group == nil {
 				group = &sessionGroup{conns: make(map[net.Conn]struct{})}
 				d.managedSessions[h.email] = group
 			}
 			group.conns[h.conn] = struct{}{}
-			d.mu.Unlock()
 		}
+		d.mu.Unlock()
 	}
 	return errors.Join(failures...)
 }
@@ -337,8 +413,16 @@ func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, 
 func (d *LimitDispatcher) ResetConns() {
 	d.mu.Lock()
 	d.activeIPs = make(map[string]map[string]int)
+	owners := d.muxOwners
+	d.muxOwners = nil
 	d.mu.Unlock()
-
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, owner := range owners {
+		if err := owner.Retire(ctx); err != nil {
+			nlog.Core().Warn("mux retirement on shutdown", "error", err)
+		}
+	}
 	d.connCount.Store(0)
 }
 

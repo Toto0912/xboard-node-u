@@ -15,6 +15,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
@@ -28,7 +29,11 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"runtime"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -77,6 +82,23 @@ func TestUpgradeRealProtocols(t *testing.T) {
 			go func() { defer c.Close(); io.Copy(c, c) }()
 		}
 	}()
+	udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	peers := make(chan int, 32)
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, peer, err := udp.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			peers <- peer.(*net.UDPAddr).Port
+			_, _ = udp.WriteTo(buf[:n], peer)
+		}
+	}()
 	for _, name := range []string{"vmess", "vless", "trojan", "shadowsocks", "ss2022", "vless-ws", "vless-grpc", "vless-xhttp", "vless-mux", "hysteria"} {
 		t.Run(name, func(t *testing.T) {
 			n := &model.NodeSpec{Protocol: name, ListenIP: "127.0.0.1", ServerPort: freeTestPort(t), Cipher: "aes-128-gcm", CustomRoutes: []map[string]any{{"type": "field", "ip": []string{"127.0.0.1/32"}, "outboundTag": "direct"}}}
@@ -113,7 +135,7 @@ func TestUpgradeRealProtocols(t *testing.T) {
 				t.Fatal(err)
 			}
 			original := s.instance
-			dial := func(user model.UserSpec) net.Conn {
+			dialTo := func(user model.UserSpec, endpoint string) net.Conn {
 				t.Helper()
 				settings := map[string]any{}
 				account := map[string]any{"id": user.UUID, "encryption": "none", "security": "auto"}
@@ -175,11 +197,11 @@ func TestUpgradeRealProtocols(t *testing.T) {
 				if err := client.Start(); err != nil {
 					t.Fatal(err)
 				}
-				dest, err := xnet.ParseDestination("tcp:" + echo.Addr().String())
+				dest, err := xnet.ParseDestination(endpoint)
 				if err != nil {
 					t.Fatal(err)
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				ctx, cancel := context.WithCancel(context.Background())
 				t.Cleanup(cancel)
 				c, err := xcore.Dial(ctx, client, dest)
 				if err != nil {
@@ -188,6 +210,8 @@ func TestUpgradeRealProtocols(t *testing.T) {
 				t.Cleanup(func() { c.Close() })
 				return c
 			}
+			dial := func(user model.UserSpec) net.Conn { return dialTo(user, "tcp:"+echo.Addr().String()) }
+			dialDatagram := func(user model.UserSpec) net.Conn { return dialTo(user, "udp:"+udp.LocalAddr().String()) }
 			echoRequest := func(c net.Conn) {
 				t.Helper()
 				c.SetDeadline(time.Now().Add(3 * time.Second))
@@ -214,6 +238,69 @@ func TestUpgradeRealProtocols(t *testing.T) {
 			echoRequest(first)
 			second := dial(testUsers[1])
 			echoRequest(second)
+			if name == "vless" || name == "vmess" || name == "shadowsocks" || name == "trojan" || name == "ss2022" || name == "hysteria" {
+				udpA, udpB := dialDatagram(testUsers[0]), dialDatagram(testUsers[1])
+				echoRequest(udpA)
+				peerA := <-peers
+				echoRequest(udpB)
+				peerB := <-peers
+				observe := func(port int) string {
+					if runtime.GOOS == "linux" {
+						return socketInode(t, port)
+					}
+					return ""
+				}
+				oldSocket := observe(peerA)
+				target := slices.Clone(testUsers)
+				target[0].SpeedLimit = 10
+				if _, _, err := s.UpdateUsers(target); err != nil {
+					t.Fatal(err)
+				}
+				echoRequest(first)
+				echoRequest(udpA)
+				if <-peers != peerA {
+					t.Fatal("limit changed A packet flow")
+				}
+				echoRequest(udpB)
+				if <-peers != peerB {
+					t.Fatal("limit changed B packet flow")
+				}
+				target[0].UUID = "abcd5678-1234-4567-8901-111111111111"
+				if _, _, err := s.UpdateUsers(target); err != nil {
+					t.Fatal(err)
+				}
+				closed := make(chan error, 1)
+				go func() { var p [1]byte; _, err := first.Read(p[:]); closed <- err }()
+				select {
+				case err := <-closed:
+					if err == nil {
+						t.Fatal("retired stream delivered data")
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("old stream still open")
+				}
+				if s.instance != original {
+					t.Fatal("rotation replaced listener")
+				}
+				echoRequest(second)
+				replacement := dial(target[0])
+				echoRequest(replacement)
+				awaitClosedSocket(t, oldSocket)
+				echoRequest(udpB)
+				if <-peers != peerB {
+					t.Fatal("rotation changed B packet flow")
+				}
+				echoRequest(dialDatagram(target[0]))
+				newSocket := observe(<-peers)
+				if _, err := s.RemoveUsers(target[:1]); err != nil {
+					t.Fatal(err)
+				}
+				awaitClosedSocket(t, newSocket)
+				echoRequest(udpB)
+				if <-peers != peerB {
+					t.Fatal("removal changed B packet flow")
+				}
+			}
 			if _, err := s.RemoveUsers(testUsers[:1]); err != nil {
 				t.Fatal(err)
 			}
@@ -370,5 +457,52 @@ func testPanelCDNXHTTP(t *testing.T, realityDownlink bool) {
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatalf("echo mismatch: %q", got)
+	}
+}
+
+func socketInode(t *testing.T, port int) string {
+	t.Helper()
+	hexPort := fmt.Sprintf(":%04X", port)
+	for _, path := range []string{"/proc/self/net/udp", "/proc/self/net/udp6"} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			cols := strings.Fields(line)
+			if len(cols) > 9 && strings.HasSuffix(cols[1], hexPort) && cols[9] != "0" {
+				return "socket:[" + cols[9] + "]"
+			}
+		}
+	}
+	t.Fatalf("no kernel UDP socket on port %d", port)
+	return ""
+}
+
+func holdsSocket(inode string) bool {
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		panic(err)
+	}
+	for _, fd := range fds {
+		target, err := os.Readlink("/proc/self/fd/" + fd.Name())
+		if err == nil && target == inode {
+			return true
+		}
+	}
+	return false
+}
+
+func awaitClosedSocket(t *testing.T, inode string) {
+	t.Helper()
+	if inode == "" {
+		return
+	}
+	end := time.Now().Add(time.Second)
+	for holdsSocket(inode) && time.Now().Before(end) {
+		time.Sleep(time.Millisecond)
+	}
+	if holdsSocket(inode) {
+		t.Fatal("retired account still owns original outbound UDP socket")
 	}
 }
