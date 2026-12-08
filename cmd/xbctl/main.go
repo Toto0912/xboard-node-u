@@ -943,8 +943,6 @@ func runConfig(args []string) error {
 		return runConfigHealthPort(args[1:])
 	case "metadata":
 		return runConfigMetadata(args[1:])
-	case "migrate-empty-v241":
-		return runMigrateEmptyV241(args[1:])
 	default:
 		return fmt.Errorf("unknown config command: %s", args[0])
 	}

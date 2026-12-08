@@ -518,26 +518,11 @@ install_or_upgrade() {
     target_config=$ROOT/config.yml
     if [ "$WRITE_CONFIG" = 1 ]; then target_config=$TMP/config.yml; fi
     if ! deployment=$(deployment_for "$target_config" 2>"$TMP/config-error"); then
-        status=0
-        if [ "$EXPECT_EMPTY" = 1 ]; then rc-service xboard-node status >/dev/null 2>&1 || status=$?; fi
-        # OpenRC returns 3 for a stopped service. Other failures do not prove it is stopped.
-        if [ "$status" != 3 ] || ! sha256sum "$target_config" "$ROOT/install-meta.json" > "$TMP/legacy-input.sha256" ||
-            ! "$TMP/$CLI_ASSET" config migrate-empty-v241 --config "$target_config" --meta "$ROOT/install-meta.json" --output "$TMP/config.yml" --installed-binary "$BIN"; then
-            cat "$TMP/config-error" >&2
-            die '节点配置无效，未更换文件'
-        fi
-        deployment=$(deployment_for "$TMP/config.yml") || die '迁移后的配置无效，未更换文件'
-        [ "$deployment" = empty ] || die '迁移后的绑定非空，未更换文件'
-        WRITE_CONFIG=1
+        cat "$TMP/config-error" >&2
+        die '节点配置无效，未更换文件'
     fi
     if [ "$EXPECT_EMPTY" = 1 ] && [ "$deployment" != empty ]; then die '当前仍有绑定，已中止升级'; fi
     snapshot
-    if [ -f "$TMP/legacy-input.sha256" ]; then
-        if [ "$WAS_RUNNING" = 1 ] || ! sha256sum -c "$TMP/legacy-input.sha256" >/dev/null; then
-            die '迁移期间节点状态或配置发生变化，未更换文件'
-        fi
-        info '已确认 v2.4.1 遗留的空绑定，升级时将保存显式空名单。'
-    fi
     MUTATING=1
     if [ "$WAS_RUNNING" = 1 ]; then rc-service xboard-node stop; fi
     # Check again just before removing stale files in case a legacy boot job raced us.

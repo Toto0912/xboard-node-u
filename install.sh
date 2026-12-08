@@ -91,7 +91,7 @@ load_deployment() {
         fi
     done
     if [[ -z "$parsed" ]]; then
-        # v2.4.1 already provides typed JSON metadata, including the first
+        # Older releases already provide typed JSON metadata, including the first
         # instance's port. Its old health-port command skipped zero-valued ports.
         "$TMP_DIR/xbctl" config metadata --config "$1" --meta "$TMP_DIR/probe.json" --version "$RELEASE_VERSION" || return 1
         parsed=$(awk '/^[[:space:]]*"instance_count":[[:space:]]*[0-9]+,?$/ {n=$2+0; have=1}
@@ -987,7 +987,6 @@ perform_install() {
 }
 
 perform_upgrade() {
-    local checked_config="$CONFIG_FILE" legacy_sums=""
     detect_current_state
     if [[ "$EXPECT_EMPTY" == 1 && "$CURRENT_STATE" != installed ]]; then
         log_error "--expect-empty requires an existing installation"; return 1
@@ -1006,36 +1005,15 @@ perform_upgrade() {
     if [[ "$EXPECT_EMPTY" == 1 && "$OLD_ACTIVE_STATE" != inactive ]]; then
         log_error "--expect-empty requires a stopped service"; return 1
     fi
-    if ! load_deployment "$CONFIG_FILE" "$CREDENTIALS_FILE" 2>"$TMP_DIR/layout.err"; then
-        if [[ "$EXPECT_EMPTY" != 1 ]]; then cat "$TMP_DIR/layout.err" >&2; return 1; fi
-        legacy_sums=$(sha256sum -- "$CONFIG_FILE" "$INSTALL_META") || return 1
-        checked_config="$TMP_DIR/empty.yml"
-        if ! "$TMP_DIR/xbctl" config migrate-empty-v241 --config "$CONFIG_FILE" --meta "$INSTALL_META" --output "$checked_config" --installed-binary "$BINARY_PATH"; then
-            cat "$TMP_DIR/layout.err" >&2
-            return 1
-        fi
-        load_deployment "$checked_config" "$CREDENTIALS_FILE"
-        log_info "Confirmed an empty v2.4.1 deployment; upgrading its saved configuration"
+    if ! load_deployment "$CONFIG_FILE" "$CREDENTIALS_FILE"; then
+        return 1
     fi
     if [[ "$EXPECT_EMPTY" == 1 && "$HEALTH_PORT" != empty ]]; then
         log_error "--expect-empty could not confirm an empty deployment"; return 1
     fi
-    "$TMP_DIR/xbctl" config metadata --config "$checked_config" --meta "$TMP_DIR/install-meta.json" --version "$RELEASE_VERSION"
+    "$TMP_DIR/xbctl" config metadata --config "$CONFIG_FILE" --meta "$TMP_DIR/install-meta.json" --version "$RELEASE_VERSION"
     backup_existing_state
-    # Historical bind commands did not take the install lock. Keep a newer
-    # configuration if an operator rebound or restarted the node during staging.
-    if [[ -n "$legacy_sums" ]]; then
-        local current_sums state
-        current_sums=$(sha256sum -- "$CONFIG_FILE" "$INSTALL_META") || return 1
-        state=$(systemctl show --property=ActiveState --value "$SERVICE_NAME") || return 1
-        if [[ "$current_sums" != "$legacy_sums" || "$state" != inactive ]]; then
-            log_error "Legacy files or service state changed while preparing migration"; return 1
-        fi
-    fi
     MUTATING=1
-    if [[ "$checked_config" != "$CONFIG_FILE" ]]; then
-        install -m 600 "$checked_config" "$CONFIG_FILE"
-    fi
     install -m 755 "$TMP_DIR/xboard-node" "$BINARY_PATH"
     install -m 755 "$TMP_DIR/xbctl" "$CLI_PATH"
     install -m 644 "$TMP_DIR/install-meta.json" "$INSTALL_META"

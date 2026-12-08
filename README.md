@@ -16,8 +16,7 @@
 [v2.4 - lastest 二次开发功能说明](docs/v2.4%20-%20lastest%20二次开发功能说明.md)\
 [v1.0 - v2.3 二次开发功能说明](docs/v1.0%20-%20v2.3%20二次开发功能说明.md)
 
-- **v2.4.2 升级需额外操作**。使用 v2.4.1 旧安装器的 OpenRC 和 systemd 节点，请以 root 执行一次[首次迁移命令](docs/v2.4%20-%20lastest%20二次开发功能说明.md#存量节点首次迁移)，按提示输入目标发行标签（本次为 `v2.4.7`）即可完成升级。以后照常使用 `xbctl upgrade`。
-- v2.4.1 新增带回执的流量批次上报、机器子节点切换 XHTTP 时自动改用 Xray，并改进撤权同步、证书续签和 VLESS TCP 限速。
+- v2.4.2 新增带回执的流量批次上报、机器子节点切换 XHTTP 时自动改用 Xray，并加固授权热更新、升级校验、证书续签与 VLESS TCP 限速。
 - v2.3.0 新增 [HY2 端口跳跃与自动转发](docs/HY2-PORT-HOPPING.md)，两种内核、三种运行模式共用范围管理及规则清理。
 - v2.2.1 同步 Xray-core 官方最新正式版 **26.11.9**。
 - v1.1.0 新增 Xray Fallback 回落功能。
@@ -78,7 +77,7 @@ xbctl log        # 查看日志
 xbctl upgrade    # 升级到最新正式版
 ```
 
-**从 v2.4.1 旧安装器首次升级**，请按[存量节点首次迁移](docs/v2.4%20-%20lastest%20二次开发功能说明.md#存量节点首次迁移)操作一次。此后照常执行 `xbctl upgrade`，在线升级会校验同一发行标签的文件，并刷新本机安装器（OpenRC 的 `install-alpine.sh`、systemd 已保存的 `install.sh`）。
+执行 `xbctl upgrade` 时，在线升级会校验同一发行标签的文件，并刷新本机安装器（OpenRC 的 `install-alpine.sh`、systemd 已保存的 `install.sh`）。
 
 使用自编译程序时，通过 `--binary` 和 `--xbctl-binary` 指定本地文件。OpenRC 离线升级还需要 `--checksums`。
 

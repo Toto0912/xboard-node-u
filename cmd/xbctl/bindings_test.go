@@ -159,7 +159,7 @@ func TestUpgradeCopyAndVersion(t *testing.T) {
 	if !bytes.Equal(data, got) {
 		t.Fatal("failed backup replaced good file")
 	}
-	if v := binaryVersion("xboard-node v2.4.1 (built 2026)\nsing-box v1\nXray core\n"); v != "v2.4.1" {
+	if v := binaryVersion("xboard-node v2.4.2 (built 2026)\nsing-box v1\nXray core\n"); v != "v2.4.2" {
 		t.Fatal(v)
 	}
 }
