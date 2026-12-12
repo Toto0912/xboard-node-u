@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -19,6 +20,14 @@ import (
 type M = map[string]interface{}
 
 func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	custom, err := kernel.LoadCustomConfig(kcfg.CustomConfig)
+	if err != nil {
+		nlog.Core().Error("failed to load custom xray config", "error", err)
+	}
+	return buildWithCustom(kcfg, nc, users, tc, custom)
+}
+
+func buildWithCustom(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert, custom M) M {
 	var outbounds []M
 	tags := make(map[string]bool)
 
@@ -80,9 +89,9 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	}
 
 	// Merge panel routes and static config routes
-	cfg["routing"] = buildRouting(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute))
+	cfg["routing"] = buildRouting(nc.Routes, nc.CustomRouteRules, kernel.MergeRouteList(nc.CustomRoutes, kcfg.CustomRoute))
 
-	mergeCustomXray(cfg, kcfg)
+	mergeCustomXray(cfg, custom)
 	return cfg
 }
 
@@ -106,13 +115,6 @@ func outboundConfigToXray(oc model.OutboundConfig) M {
 	return m
 }
 
-func mergeRouteList(a, b []map[string]any) []map[string]any {
-	res := make([]map[string]any, 0, len(a)+len(b))
-	res = append(res, a...)
-	res = append(res, b...)
-	return res
-}
-
 // mergeCustomXray deep-merges a custom Xray config file into the generated config.
 // Merge strategy (compatible with V2bX/XrayR custom DNS etc.):
 //   - dns: custom replaces auto-generated
@@ -120,12 +122,7 @@ func mergeRouteList(a, b []map[string]any) []map[string]any {
 //   - routing.rules: custom rules prepended (matched first)
 //   - policy, api: custom deep-merges
 //   - inbounds: NOT merged (panel-managed, authoritative)
-func mergeCustomXray(cfg M, kcfg config.KernelConfig) {
-	custom, err := kernel.LoadCustomConfig(kcfg.CustomConfig)
-	if err != nil {
-		nlog.Core().Error("failed to load custom xray config", "error", err)
-		return
-	}
+func mergeCustomXray(cfg M, custom M) {
 	if custom == nil {
 		return
 	}
@@ -805,7 +802,7 @@ func compilePanelRouteRule(rule model.RouteRule) []M {
 }
 
 func compileCustomRouteRule(rule model.CustomRouteRule) []M {
-	outbound := xrayOutboundForAction(rule.Action)
+	outbound := rule.Action.OutboundTag()
 	var compiled []M
 
 	if len(rule.Match.Domains) > 0 || len(rule.Match.DomainSuffixes) > 0 {
@@ -839,7 +836,7 @@ func compileCustomRouteRule(rule model.CustomRouteRule) []M {
 	if len(rule.Match.IPCIDRs) > 0 {
 		compiled = append(compiled, M{
 			"type":        "field",
-			"ip":          copyStrings(rule.Match.IPCIDRs),
+			"ip":          slices.Clone(rule.Match.IPCIDRs),
 			"outboundTag": outbound,
 		})
 	}
@@ -860,7 +857,7 @@ func compileCustomRouteRule(rule model.CustomRouteRule) []M {
 	if len(rule.Match.SourceCIDRs) > 0 {
 		compiled = append(compiled, M{
 			"type":        "field",
-			"source":      copyStrings(rule.Match.SourceCIDRs),
+			"source":      slices.Clone(rule.Match.SourceCIDRs),
 			"outboundTag": outbound,
 		})
 	}
@@ -872,29 +869,6 @@ func compileCustomRouteRule(rule model.CustomRouteRule) []M {
 		})
 	}
 	return compiled
-}
-
-func xrayOutboundForAction(action model.RouteAction) string {
-	switch action.Type {
-	case "direct":
-		return "direct"
-	case "route":
-		if action.Target != "" {
-			return action.Target
-		}
-		return "block"
-	default:
-		return "block"
-	}
-}
-
-func copyStrings(src []string) []string {
-	if len(src) == 0 {
-		return nil
-	}
-	out := make([]string, len(src))
-	copy(out, src)
-	return out
 }
 
 // withoutEmptyArrays copies maps before stripping empty JSON arrays.

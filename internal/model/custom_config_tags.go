@@ -1,12 +1,11 @@
 package model
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
 
-	"gopkg.in/yaml.v3"
+	"github.com/cedar2025/xboard-node/internal/config"
 )
 
 type outboundTagSource struct {
@@ -14,9 +13,15 @@ type outboundTagSource struct {
 	Source string
 }
 
-func collectAdditionalOutboundTagSources(path string, rawOutbounds []map[string]any) ([]outboundTagSource, error) {
+func collectAdditionalOutboundTagSources(path string, rawOutbounds []map[string]any, custom map[string]any) ([]outboundTagSource, error) {
 	sources := collectRawOutboundTagSources(rawOutbounds)
-	customSources, err := collectCustomConfigOutboundTagSources(path)
+	var customSources []outboundTagSource
+	var err error
+	if custom != nil {
+		customSources, err = parsedOutboundTags(custom)
+	} else {
+		customSources, err = collectCustomConfigOutboundTagSources(path)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -55,19 +60,15 @@ func collectCustomConfigOutboundTagSources(path string) ([]outboundTagSource, er
 		return nil, nil
 	}
 
-	decoded := make(map[string]any)
-	trimmed := strings.TrimSpace(string(data))
-	if strings.HasPrefix(trimmed, "{") {
-		if err := json.Unmarshal(data, &decoded); err != nil {
-			return nil, fmt.Errorf("parse custom config as JSON: %w", err)
-		}
-	} else {
-		if err := yaml.Unmarshal(data, &decoded); err != nil {
-			return nil, fmt.Errorf("parse custom config as YAML: %w", err)
-		}
+	decoded, err := config.DecodeCustomConfig(data)
+	if err != nil {
+		return nil, err
 	}
+	return parsedOutboundTags(decoded)
+}
 
-	items, ok := toSliceOfMaps(decoded["outbounds"])
+func parsedOutboundTags(decoded map[string]any) ([]outboundTagSource, error) {
+	items, ok := config.CustomConfigObjects(decoded["outbounds"])
 	if !ok {
 		return nil, nil
 	}
@@ -81,42 +82,6 @@ func collectCustomConfigOutboundTagSources(path string) ([]outboundTagSource, er
 		sources = append(sources, outboundTagSource{Tag: tag, Source: fmt.Sprintf("kernel.custom_config.outbounds[%d]", i)})
 	}
 	return sources, nil
-}
-
-func toSliceOfMaps(v any) ([]map[string]any, bool) {
-	if v == nil {
-		return nil, false
-	}
-	switch items := v.(type) {
-	case []any:
-		result := make([]map[string]any, 0, len(items))
-		for _, item := range items {
-			mapped, ok := toMap(item)
-			if ok {
-				result = append(result, mapped)
-			}
-		}
-		return result, len(result) > 0
-	case []map[string]any:
-		return items, len(items) > 0
-	default:
-		return nil, false
-	}
-}
-
-func toMap(v any) (map[string]any, bool) {
-	switch mapped := v.(type) {
-	case map[string]any:
-		return mapped, true
-	case map[any]any:
-		result := make(map[string]any, len(mapped))
-		for k, val := range mapped {
-			result[fmt.Sprint(k)] = val
-		}
-		return result, true
-	default:
-		return nil, false
-	}
 }
 
 func validateOutboundTagCollisions(structured []OutboundConfig, additional []outboundTagSource) error {

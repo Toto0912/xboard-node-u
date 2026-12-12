@@ -1,7 +1,7 @@
 # HY2 独立节点（sing-box）。准备域名证书/私钥文件，替换域名和密码。
 kernel:
   type: singbox
-  config_dir: /var/lib/xboard-node/standalone-hy2
+  config_dir: /etc/xboard-node/data/standalone-hy2
   log_level: warn
 cert:
   cert_mode: file
@@ -17,6 +17,28 @@ standalone:
     tls: 1
     tls_settings:
       server_name: "hy2.example.com"
+    # 普通 HTTP/3 请求收到下面的网页；客户端按原来的 HY2 密码连接。
+    hy2_settings:
+      kernel: singbox
+      masquerade:
+        type: string
+        status_code: 200
+        headers:
+          Content-Type: ["text/html; charset=utf-8"]
+        content: "<!doctype html><title>Welcome</title><h1>Welcome</h1>"
+
+      # 三种方式任选一种。切换时删除上方整个 masquerade 段，再取消所选示例的注释。
+      # file：提供本地静态网站。将网页放入 directory 指定的目录，并确保节点进程可读。
+      # masquerade:
+      #   type: file
+      #   directory: /var/www/hy2
+
+      # proxy：反向代理到网站。将 url 换成节点可访问的目标地址，rewrite_host 会将 Host 改为目标主机名。
+      # masquerade:
+      #   type: proxy
+      #   url: https://www.example.com
+      #   rewrite_host: true
+
   users:
     - id: 1
       # HY2 的 uuid 字段用作认证密码。

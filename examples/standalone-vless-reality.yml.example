@@ -1,7 +1,8 @@
+# 选用一段完整配置：上段为 Reality，下段为 XHTTP + TLS。
 # VLESS + Reality 独立节点（sing-box）。替换 UUID、私钥、short_id 和目标域名。
 kernel:
   type: singbox
-  config_dir: /var/lib/xboard-node/standalone-vless-reality
+  config_dir: /etc/xboard-node/data/standalone-vless-reality
   log_level: warn
 standalone:
   enabled: true
@@ -10,6 +11,7 @@ standalone:
     listen_ip: "0.0.0.0"
     server_port: 443
     network: tcp
+    # tls: 1 表示 TLS，tls: 2 表示 Reality。
     tls: 2
     flow: xtls-rprx-vision
     tls_settings:
@@ -21,6 +23,38 @@ standalone:
   users:
     - id: 1
       uuid: "00000000-0000-4000-8000-000000000001"
+log:
+  level: info
+  output: stdout
+health_port: 0
+
+---
+# VLESS + XHTTP + TLS（Xray）。单独复制本段到 config.yml，替换 UUID、域名和证书路径。
+# 客户端选择 VLESS、XHTTP、TLS；路径 /xhttp、模式 auto，SNI 填证书域名，flow 留空。
+kernel:
+  type: xray
+  config_dir: /etc/xboard-node/data/standalone-vless-xhttp
+  log_level: warn
+cert:
+  cert_mode: file
+  cert_file: /etc/xboard-node/certs/fullchain.pem
+  key_file: /etc/xboard-node/certs/privkey.pem
+standalone:
+  enabled: true
+  node:
+    protocol: vless
+    listen_ip: "0.0.0.0"
+    server_port: 443
+    network: xhttp
+    network_settings:
+      path: "/xhttp"
+      mode: "auto"
+    tls: 1
+    tls_settings:
+      server_name: "xhttp.example.com"
+  users:
+    - id: 1
+      uuid: "REPLACE_WITH_YOUR_UUID"
 log:
   level: info
   output: stdout

@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,9 +19,12 @@ type bindingFile struct {
 	mode os.FileMode
 }
 
-// Stage all replacements in their destination directories before publishing any.
-// Retain the old files until the last rename, so a later rename error can roll back.
 func commitBindingFiles(files []bindingFile) error {
+	return transactBindingFiles(files, nil, nil)
+}
+
+// Keep originals until both the file replacements and the requested activation succeed.
+func transactBindingFiles(files []bindingFile, validate func(map[string]string) error, activate func() error) error {
 	type change struct{ dst, staged, old string }
 	var changes []change
 	var temps []string
@@ -29,6 +33,7 @@ func commitBindingFiles(files []bindingFile) error {
 			_ = os.Remove(name)
 		}
 	}()
+	stagedPaths := make(map[string]string)
 	seen := make(map[string]bool)
 	for _, f := range files {
 		dst, err := filepath.Abs(f.path)
@@ -88,29 +93,35 @@ func commitBindingFiles(files []bindingFile) error {
 			return err
 		}
 		changes = append(changes, change{dst, staged, old})
+		stagedPaths[f.path] = staged
 	}
-	for i, c := range changes {
-		if err := os.Rename(c.staged, c.dst); err != nil {
-			for j := i - 1; j >= 0; j-- {
-				prev := changes[j]
-				if prev.old == "" {
-					err = errors.Join(err, os.Remove(prev.dst))
-				} else {
-					err = errors.Join(err, os.Rename(prev.old, prev.dst))
-				}
-			}
+	if validate != nil {
+		if err := validate(stagedPaths); err != nil {
 			return err
 		}
 	}
-	return nil
-}
-
-func writeRootConfig(path string, root *config.RootConfig) error {
-	data, err := bindingConfig(path, root, nil)
-	if err != nil {
-		return err
+	rollback := func(count int, cause error) error {
+		for i := count - 1; i >= 0; i-- {
+			prev := changes[i]
+			if prev.old == "" {
+				cause = errors.Join(cause, os.Remove(prev.dst))
+			} else {
+				cause = errors.Join(cause, os.Rename(prev.old, prev.dst))
+			}
+		}
+		return cause
 	}
-	return commitBindingFiles([]bindingFile{{path, data, 0600}})
+	for i, c := range changes {
+		if err := os.Rename(c.staged, c.dst); err != nil {
+			return rollback(i, err)
+		}
+	}
+	if activate != nil {
+		if err := activate(); err != nil {
+			return rollback(len(changes), err)
+		}
+	}
+	return nil
 }
 
 func bindingConfig(src string, root *config.RootConfig, update *config.Config) ([]byte, error) {
@@ -137,7 +148,7 @@ func bindingConfig(src string, root *config.RootConfig, update *config.Config) (
 		if err := yaml.Unmarshal(b, &inst); err != nil {
 			return err
 		}
-		id, err := inst.AutoInstanceID()
+		id, err := inst.EffectiveInstanceID()
 		if err != nil {
 			return err
 		}
@@ -166,21 +177,62 @@ func bindingConfig(src string, root *config.RootConfig, update *config.Config) (
 		for k, v := range doc {
 			old[k] = v
 		}
+		delete(old, "health_port")
 		if err := record(old); err != nil {
 			return nil, err
 		}
 		// These fields identify only the migrated binding. Shared settings stay at root.
-		for _, k := range []string{"id", "panel", "machine", "nodes", "standalone", "health_port"} {
+		for _, k := range []string{"id", "panel", "machine", "nodes", "standalone"} {
 			delete(doc, k)
 		}
 	}
 	items := make([]map[string]any, 0)
-	for _, inst := range normalizeRootInstances(root) {
-		id, err := inst.AutoInstanceID()
+	instances := normalizeRootInstances(root)
+	for _, inst := range instances {
+		id, err := inst.EffectiveInstanceID()
 		if err != nil {
 			return nil, err
 		}
-		m := original[id]
+		oldID := id
+		if len(inst.Nodes) > 0 && inst.InstanceID != "" && original[inst.InstanceID] != nil {
+			oldID = inst.InstanceID
+		}
+		m := original[oldID]
+		if m != nil && inst.IsStandalone() && (len(original) > 1) != (len(instances) > 1) {
+			if err := preserveStandaloneCertDir(src, id, len(original), inst, root.Config.Cert, m); err != nil {
+				return nil, err
+			}
+		}
+		if m != nil && ((len(original) > 1) != (len(instances) > 1) || oldID != id) {
+			k, _ := m["kernel"].(map[string]any)
+			if path, _ := k["config_dir"].(string); path == "" {
+				abs, err := filepath.Abs(src)
+				if err != nil {
+					return nil, err
+				}
+				if k == nil {
+					k = map[string]any{}
+					m["kernel"] = k
+				}
+				k["config_dir"] = config.DefaultInstanceDir(filepath.Dir(abs), oldID, len(original))
+			}
+		}
+		if entries, ok := m["nodes"].([]any); ok && len(inst.Nodes) > 0 && len(entries) != len(inst.Nodes) {
+			wanted := map[int]bool{}
+			for _, n := range inst.Nodes {
+				wanted[n.NodeID] = true
+			}
+			var left []any
+			for _, entry := range entries {
+				raw, _ := entry.(map[string]any)
+				num, _ := raw["node_id"].(int)
+				if wanted[num] {
+					left = append(left, entry)
+				}
+			}
+			m["nodes"] = left
+			m["id"] = id
+		}
 		if m == nil || (update != nil && update.InstanceID == id) {
 			fresh := m == nil
 			if fresh {
@@ -219,9 +271,6 @@ func bindingConfig(src string, root *config.RootConfig, update *config.Config) (
 			if inst.Kernel.Type != "" {
 				k["type"] = inst.Kernel.Type
 			}
-			if inst.HealthPort != 0 {
-				m["health_port"] = inst.HealthPort
-			}
 			if inst.Runtime.GoMemLimit != "" {
 				section("runtime")["gomemlimit"] = inst.Runtime.GoMemLimit
 			}
@@ -232,7 +281,35 @@ func bindingConfig(src string, root *config.RootConfig, update *config.Config) (
 		items = append(items, m)
 	}
 	doc["instances"] = items
+	if root.HasTopHealthPort {
+		doc["health_port"] = root.HealthPort
+	}
 	return yaml.Marshal(doc)
+}
+
+func preserveStandaloneCertDir(src, id string, oldCount int, inst config.Config, parent config.CertConfig, raw map[string]any) error {
+	if inst.Kernel.ConfigDir != "" || inst.Cert.CertDir != "" {
+		return nil
+	}
+	if inst.Cert.CertMode == "" {
+		inst.Cert.CertMode = parent.CertMode
+	}
+	if inst.Cert.NormalizedMode() != "self" {
+		return nil
+	}
+	path, err := filepath.Abs(src)
+	if err != nil {
+		return err
+	}
+	dir := config.DefaultInstanceDir(filepath.Dir(path), id, oldCount)
+	originalCert, _ := raw["cert"].(map[string]any)
+	cert := maps.Clone(originalCert)
+	if cert == nil {
+		cert = make(map[string]any)
+	}
+	cert["cert_dir"] = filepath.Join(dir, "certs")
+	raw["cert"] = cert
+	return nil
 }
 
 var envKeyPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
@@ -277,13 +354,12 @@ func editCredentials(src string, set map[string]string, remove map[string]bool) 
 	return []byte(b.String()), nil
 }
 
-func saveBindingRemoval(cfg, creds, meta string, root *config.RootConfig, removed []config.Config) error {
+func saveBindingRemoval(cfg, creds, meta string, root *config.RootConfig, removed []config.Config, commit func([]bindingFile) error) error {
 	files := []bindingFile{}
 	y, err := bindingConfig(cfg, root, nil)
 	if err != nil {
 		return err
 	}
-	files = append(files, bindingFile{cfg, y, 0600})
 	keys := map[string]bool{}
 	mark := func(inst config.Config, remove bool) {
 		keys[inst.Panel.TokenEnv] = remove
@@ -323,5 +399,6 @@ func saveBindingRemoval(cfg, creds, meta string, root *config.RootConfig, remove
 	if err != nil {
 		return err
 	}
-	return commitBindingFiles(append(files, bindingFile{meta, data, 0644}))
+	// Publish the watched YAML after its credentials and metadata.
+	return commit(append(files, bindingFile{meta, data, 0644}, bindingFile{cfg, y, 0600}))
 }

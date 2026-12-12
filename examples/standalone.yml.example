@@ -1,19 +1,68 @@
-# SS 独立节点（sing-box）。将密码替换为自己的强密码。
+# 三个 SS 节点同时运行。启动前为每个节点分别填写密码和密钥。
 kernel:
   type: singbox
-  config_dir: /var/lib/xboard-node/standalone-ss
   log_level: warn
-standalone:
-  enabled: true
-  node:
-    protocol: shadowsocks
-    listen_ip: "0.0.0.0"
-    server_port: 8388
-    cipher: chacha20-ietf-poly1305
-  users:
-    - id: 1
-      # SS 的 uuid 字段用作密码，不要求 UUID 格式。
-      uuid: "REPLACE_WITH_YOUR_SS_PASSWORD"
+
+instances:
+  - id: ss-chacha20
+    kernel:
+      config_dir: /etc/xboard-node/data/ss-chacha20
+    standalone:
+      enabled: true
+      node:
+        protocol: shadowsocks
+        listen_ip: "0.0.0.0"
+        server_port: 8388
+        cipher: chacha20-ietf-poly1305
+      users:
+        - id: 1
+          # SS 的 uuid 字段用作密码，不要求 UUID 格式。
+          uuid: "REPLACE_WITH_YOUR_SS_PASSWORD"
+
+  # SS2022 独立节点示例（AES-128-GCM）
+  # 先在终端运行以下命令生成密钥，并在同一个终端中输出客户端密码：
+  #   server_key=$(openssl rand -base64 16)
+  #   user_text=$(openssl rand -hex 8)
+  #   printf 'server_key: %s\nuuid: %s\n' "$server_key" "$user_text"
+  #   printf '客户端密码: %s:%s\n' "$server_key" "$(printf '%s' "$user_text" | openssl base64 -A)"
+  # 将输出的 server_key 和 uuid 分别填入下方。客户端使用相同的加密方式和完整的客户端密码（含冒号）。
+  - id: ss2022-aes128
+    kernel:
+      config_dir: /etc/xboard-node/data/ss2022-aes128
+    standalone:
+      enabled: true
+      node:
+        protocol: shadowsocks
+        listen_ip: "0.0.0.0"
+        server_port: 8389
+        cipher: 2022-blake3-aes-128-gcm
+        server_key: "REPLACE_WITH_SERVER_KEY"
+      users:
+        - id: 1
+          uuid: "REPLACE_WITH_USER_TEXT"
+
+  # SS2022 独立节点示例（AES-256-GCM）
+  # 先在终端运行以下命令生成密钥，并在同一个终端中输出客户端密码：
+  #   server_key=$(openssl rand -base64 32)
+  #   user_text=$(openssl rand -hex 16)
+  #   printf 'server_key: %s\nuuid: %s\n' "$server_key" "$user_text"
+  #   printf '客户端密码: %s:%s\n' "$server_key" "$(printf '%s' "$user_text" | openssl base64 -A)"
+  # 将输出的 server_key 和 uuid 分别填入下方。客户端使用相同的加密方式和完整的客户端密码（含冒号）。
+  - id: ss2022-aes256
+    kernel:
+      config_dir: /etc/xboard-node/data/ss2022-aes256
+    standalone:
+      enabled: true
+      node:
+        protocol: shadowsocks
+        listen_ip: "0.0.0.0"
+        server_port: 8390
+        cipher: 2022-blake3-aes-256-gcm
+        server_key: "REPLACE_WITH_SERVER_KEY"
+      users:
+        - id: 1
+          uuid: "REPLACE_WITH_USER_TEXT"
+
 log:
   level: info
   output: stdout

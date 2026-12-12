@@ -24,9 +24,6 @@ import (
 var (
 	ErrIncompatibleConfig = errors.New("incompatible node configuration")
 	ErrNodeRevoked        = errors.New("panel revoked node binding")
-	trafficMapPool        = sync.Pool{New: func() interface{} { return make(map[string][2]int64) }}
-	aliveMapPool          = sync.Pool{New: func() interface{} { return make(map[string][]string) }}
-	onlineMapPool         = sync.Pool{New: func() interface{} { return make(map[string]int) }}
 )
 
 // Client communicates with the Xboard panel API.
@@ -138,46 +135,16 @@ func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online
 ) error {
 	payload := make(map[string]interface{})
 
+	// encoding/json encodes integer map keys as decimal strings.
 	if len(traffic) > 0 {
-		t := trafficMapPool.Get().(map[string][2]int64)
-		for uid, d := range traffic {
-			t[strconv.Itoa(uid)] = d
-		}
-		payload["traffic"] = t
-		defer func() {
-			for k := range t {
-				delete(t, k)
-			}
-			trafficMapPool.Put(t)
-		}()
+		payload["traffic"] = traffic
 	}
-
+	// An explicit empty snapshot clears the panel's previous devices.
 	if alive != nil {
-		a := aliveMapPool.Get().(map[string][]string)
-		for uid, ips := range alive {
-			a[strconv.Itoa(uid)] = ips
-		}
-		payload["alive"] = a
-		defer func() {
-			for k := range a {
-				delete(a, k)
-			}
-			aliveMapPool.Put(a)
-		}()
+		payload["alive"] = alive
 	}
-
 	if len(online) > 0 {
-		o := onlineMapPool.Get().(map[string]int)
-		for uid, count := range online {
-			o[strconv.Itoa(uid)] = count
-		}
-		payload["online"] = o
-		defer func() {
-			for k := range o {
-				delete(o, k)
-			}
-			onlineMapPool.Put(o)
-		}()
+		payload["online"] = online
 	}
 
 	status := map[string]interface{}{
@@ -472,9 +439,6 @@ func (c *Client) GetMachineNodesContext(ctx context.Context) (*MachineNodesRespo
 
 // ReportMachineStatus sends machine-level load metrics to the panel.
 // netIn/netOut are bytes/sec; negative values mean "unavailable" (first sample).
-func (c *Client) ReportMachineStatus(cpu float64, mem, swap, disk [2]uint64, netIn, netOut float64) error {
-	return c.ReportMachineStatusContext(context.Background(), cpu, mem, swap, disk, netIn, netOut)
-}
 
 func (c *Client) ReportMachineStatusContext(ctx context.Context, cpu float64, mem, swap, disk [2]uint64, netIn, netOut float64) error {
 	payload := map[string]interface{}{
@@ -547,10 +511,6 @@ func (c *Client) postJSONContext(ctx context.Context, path string, payload map[s
 		return fmt.Errorf("status %d: %s", resp.StatusCode, respBody)
 	}
 	return nil
-}
-
-func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string) (*http.Response, error) {
-	return c.doRequestContext(context.Background(), method, path, body, ifNoneMatch)
 }
 
 func (c *Client) doRequestContext(ctx context.Context, method, path string, body []byte, ifNoneMatch string) (*http.Response, error) {

@@ -133,17 +133,19 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 		return "", "", false, nil
 	}
 	email = si.User.Email
+	var policy *kernel.UserPolicy
+	if d.userPolicy != nil {
+		policy = d.userPolicy.Load()
+	}
 	var policyLimit *int
-	if si.Tag == d.managedTag && d.userPolicy != nil {
-		if policy := d.userPolicy.Load(); policy != nil {
-			idStr, ok := strings.CutPrefix(email, "user@")
-			id, parseErr := strconv.Atoi(idStr)
-			limit, allowed := policy.DeviceLimit(id, "")
-			if !ok || parseErr != nil || !allowed {
-				return "", "", false, errors.New("managed user is not active")
-			}
-			policyLimit = &limit
+	if si.Tag == d.managedTag && policy != nil {
+		idStr, ok := strings.CutPrefix(email, "user@")
+		id, parseErr := strconv.Atoi(idStr)
+		limit, allowed := policy.DeviceLimit(id, "")
+		if !ok || parseErr != nil || !allowed {
+			return "", "", false, errors.New("managed user is not active")
 		}
+		policyLimit = &limit
 	}
 	// The native UserManager prevents future handshakes. Keep accepted managed
 	// streams by identity so withdrawing an account also ends its active traffic.
@@ -168,6 +170,7 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 	isTCP = dest.Network == net.Network_TCP
 
 	if d.checkDeviceLimit(email, sourceIP, isTCP, policyLimit) {
+		policy.NoteDeviceLimitRejection()
 		nlog.Core().Debug("xray: device limit exceeded", "email", email, "ip", sourceIP)
 		return "", "", false, errors.New("device limit exceeded for " + email)
 	}

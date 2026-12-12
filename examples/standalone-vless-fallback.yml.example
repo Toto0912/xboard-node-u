@@ -2,7 +2,7 @@
 # 准备真实域名证书及私钥，并在 127.0.0.1:8080 运行明文 HTTP 网站。
 kernel:
   type: xray
-  config_dir: /var/lib/xboard-node/standalone-vless-fallback
+  config_dir: /etc/xboard-node/data/standalone-vless-fallback
   log_level: warn
 cert:
   cert_mode: file

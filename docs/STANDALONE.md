@@ -6,19 +6,23 @@
 
 ## 单独运行一个节点
 
-首次安装时，可在 `install.sh --interactive` 或 `install-alpine.sh --interactive` 安装向导中选择 **3) 无面板裸核运行**（或直接传入 `--mode standalone`）。安装器会直接安装程序与系统服务，并将 [SS 独立节点示例](../examples/standalone.yml.example) 写入 `/etc/xboard-node/config.yml`，此时服务**暂不启动，也未开启开机自启**。
+首次安装时，可在 `install.sh --interactive` 或 `install-alpine.sh --interactive` 安装向导中选择 **3) 无面板裸核运行**（或直接传入 `--mode standalone`）。安装器会直接安装程序与系统服务，并将 [SS 独立节点示例](../examples/standalone-ss-single.yml.example) 写入 `/etc/xboard-node/config.yml`，此时服务**暂不启动，也未开启开机自启**。
 
 请手动编辑 `/etc/xboard-node/config.yml`（务必修改默认密码和端口，或将文件内容替换为下方所需协议的完整示例）后保存：
 
 | 协议 | 配置示例 | 需要修改 | 放行端口 |
 | --- | --- | --- | --- |
-| SS | [完整配置](../examples/standalone.yml.example) | 密码、监听端口 | 示例为 8388 TCP / UDP |
+| SS（三个实例同时运行） | [完整配置](../examples/standalone.yml.example) | 密码、监听端口 | 示例为 8388（ChaCha20）、8389（SS2022 AES-128）、8390（SS2022 AES-256），均为 TCP / UDP |
 | VLESS + Reality | [完整配置](../examples/standalone-vless-reality.yml.example) | UUID、Reality 私钥、short ID、目标域名及端口 | 示例为 443 TCP |
+| VLESS + XHTTP + TLS | [完整配置（第二段）](../examples/standalone-vless-reality.yml.example) | UUID、域名、证书路径及 XHTTP 路径 | 示例为 443 TCP |
 | HY2 | [完整配置](../examples/standalone-hy2.yml.example) | 密码、域名、证书路径及端口 | 示例为 8443 UDP |
+| AnyTLS | [完整配置](../examples/standalone-anytls.yml.example) | 密码、域名及证书路径 | 示例为 443 TCP |
+| TUIC v5 | [完整配置](../examples/standalone-tuic.yml.example) | UUID（客户端密码取同值）、域名及证书路径 | 示例为 443 UDP |
+| Naive | [完整配置](../examples/standalone-naive.yml.example) | 用户 ID 和密码、域名及证书路径 | 示例为 8443 TCP |
 | Xray Reality 原生回落 | [完整配置](../examples/standalone-xray-reality-fallback.yml.example) | UUID、Reality 私钥、Short ID、原目标和明文回落后端 | 示例为 443 TCP |
 | VLESS + TLS 回落 | [完整配置](../examples/standalone-vless-fallback.yml.example) | UUID、域名、证书路径及本地网站端口 | 示例为 443 TCP |
 
-SS、Reality 和 HY2 示例使用 sing-box，TLS 回落和 Reality 原生回落示例使用 Xray。配置只保留所选示例，不要把多个完整示例直接拼接在文件最外层。示例监听所有 IPv4 接口，客户端填写服务器公网 IP 或域名。
+SS、Reality、HY2、AnyTLS、TUIC 和 Naive 示例使用 sing-box，XHTTP、TLS 回落和 Reality 原生回落示例使用 Xray。配置只保留所选示例，不要把多个完整示例直接拼接在文件最外层。示例监听所有 IPv4 接口，客户端填写服务器公网 IP 或域名。
 
 以 root 执行（首次启用并启动服务；已有运行中服务修改配置后改为 `xbctl restart`）：
 
@@ -35,9 +39,10 @@ xboard-node -c /path/to/config.yml
 
 ### 客户端参数
 
-- **SS**：服务器地址、端口与服务端对应；加密使用 `chacha20-ietf-poly1305`，密码对应 `standalone.users[].uuid`。
+- **SS**：三节点示例在一个进程中同时提供三个端口。8388 使用用户密码；8389 和 8390 分别使用各自示例命令生成的完整 SS2022 客户端密码。
 - **VLESS + Reality**：使用真实 UUID 和自己生成的 Reality X25519 密钥对；私钥填入服务端 `private_key`，公钥填入客户端。客户端使用相同的 UUID、SNI（`server_name`）和 short ID，传输为 TCP，安全为 Reality，flow 为 `xtls-rprx-vision`。示例域名必须替换为实际可用的 Reality 目标，客户端指纹可设为 `chrome`。
-- **HY2**：认证密码对应 `standalone.users[].uuid`。提前准备与实际域名匹配的证书及私钥，修改 `cert_file`、`key_file`；客户端 SNI 使用该域名，并正常验证证书。`protocol: hysteria` 加 `version: 2` 表示 HY2。
+- **VLESS + XHTTP + TLS**：客户端使用相同的 UUID、端口和证书域名，传输选 XHTTP，路径填 `/xhttp`，模式选 `auto`，启用 TLS，flow 留空。
+- **HY2**：认证密码对应 `standalone.users[].uuid`。提前准备与实际域名匹配的证书及私钥，修改 `cert_file`、`key_file`；客户端 SNI 使用该域名，并正常验证证书。`protocol: hysteria` 加 `version: 2` 表示 HY2。示例用静态网页响应未认证的 HTTP/3 请求，可修改 `masquerade.content` 自定义页面。
 
 ## Xray fallback 回落
 
@@ -226,7 +231,11 @@ instances:
 
 保留自己原有的机器实例，包括 ID、内核、`token_env` 和对应凭据文件；只追加第二项。VLESS + Reality 或 HY2 也可照此追加，将相应完整示例缩进到一个新的 `- id:` 下，HY2 的 `cert` 同样放在该实例内。
 
-每个实例的 `id`、`kernel.config_dir` 和代理监听端口必须不同，且不能与面板下发的节点冲突。示例中的 `health_port: 0` 表示关闭健康检查监听，与代理端口无关。
+同一进程内配置多个无面板节点时，为每个实例填写唯一的 `id`，例如 `ss2022-aes128`。ID 以字母或数字开头，可含连字符和下划线。单节点配置可以省略 ID。
+
+每个实例的 `id`、`kernel.config_dir` 和代理监听端口必须不同，且不能与面板下发的节点冲突。
+
+整个进程只启用一个健康检查端口。多实例配置建议把 `health_port` 写在与 `instances` 同级的顶层。顶层显式设置为 `0` 会关闭健康检查，未设置时沿用第一个实例的值。后续实例的 `health_port` 不会再开启监听。启用时请选择未被代理占用的 TCP 端口。
 
 若原来没有 `instances:`，先把原有机器配置整体缩进到第一个实例，再追加独立实例。保存后执行 `xbctl restart`；该操作会重启所有实例，已有连接会短暂中断。
 

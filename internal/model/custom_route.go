@@ -22,37 +22,15 @@ type RouteAction struct {
 	Target string
 }
 
-func cloneCustomRouteRules(src []CustomRouteRule) []CustomRouteRule {
-	if len(src) == 0 {
-		return nil
+// OutboundTag preserves the block fallback for actions without a usable target.
+func (a RouteAction) OutboundTag() string {
+	switch a.Type {
+	case "direct":
+		return "direct"
+	case "route":
+		if a.Target != "" {
+			return a.Target
+		}
 	}
-	out := make([]CustomRouteRule, 0, len(src))
-	for _, rule := range src {
-		out = append(out, CustomRouteRule{
-			Name:     rule.Name,
-			Disabled: rule.Disabled,
-			Match:    cloneRouteMatch(rule.Match),
-			Action:   cloneRouteAction(rule.Action),
-		})
-	}
-	return out
-}
-
-func cloneRouteMatch(src RouteMatch) RouteMatch {
-	return RouteMatch{
-		Domains:        cloneStringSlice(src.Domains),
-		DomainSuffixes: cloneStringSlice(src.DomainSuffixes),
-		IPCIDRs:        cloneStringSlice(src.IPCIDRs),
-		Ports:          cloneStringSlice(src.Ports),
-		Networks:       cloneStringSlice(src.Networks),
-		SourceCIDRs:    cloneStringSlice(src.SourceCIDRs),
-		SourcePorts:    cloneStringSlice(src.SourcePorts),
-	}
-}
-
-func cloneRouteAction(src RouteAction) RouteAction {
-	return RouteAction{
-		Type:   src.Type,
-		Target: src.Target,
-	}
+	return "block"
 }

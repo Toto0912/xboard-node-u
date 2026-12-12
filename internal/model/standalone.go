@@ -104,13 +104,19 @@ func NodeSpecFromStandalone(cfg *config.Config) *NodeSpec {
 }
 
 func NodeSpecFromStandaloneValidated(cfg *config.Config) (*NodeSpec, error) {
+	return ValidateStandaloneSnapshot(cfg, nil)
+}
+
+// ValidateStandaloneSnapshot shares startup validation with local preflight.
+// A supplied snapshot avoids reopening an external file during validation.
+func ValidateStandaloneSnapshot(cfg *config.Config, custom map[string]any) (*NodeSpec, error) {
 	if cfg.IsStandalone() {
 		if err := cfg.Standalone.Node.ValidateFallbacks(cfg.Kernel.Type); err != nil {
 			return nil, err
 		}
 	}
 	spec := NodeSpecFromStandalone(cfg)
-	if err := ValidateNodeSpec(spec, cfg.Kernel); err != nil {
+	if err := validateNodeSpec(spec, cfg.Kernel, custom); err != nil {
 		return nil, err
 	}
 	return spec, nil

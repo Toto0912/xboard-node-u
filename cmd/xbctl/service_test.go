@@ -91,7 +91,7 @@ func TestSupervisorRequiresLiveBinaryChild(t *testing.T) {
 	if err := os.WriteFile(children, []byte("43 44"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if supervisedNodeRunning(dir, pidfile, defaultBinaryPath) {
+	if supervisedNodePID(dir, pidfile, defaultBinaryPath) != "" {
 		t.Fatal("supervisor without node reported running")
 	}
 	if err := os.MkdirAll(filepath.Join(dir, "43"), 0700); err != nil {
@@ -100,7 +100,7 @@ func TestSupervisorRequiresLiveBinaryChild(t *testing.T) {
 	if err := os.Symlink(defaultBinaryPath, filepath.Join(dir, "43", "exe")); err != nil {
 		t.Fatal(err)
 	}
-	if !supervisedNodeRunning(dir, pidfile, defaultBinaryPath) {
+	if supervisedNodePID(dir, pidfile, defaultBinaryPath) == "" {
 		t.Fatal("live node not found")
 	}
 }
@@ -150,7 +150,7 @@ func TestMetadataPreservesConfigAndInlineTokens(t *testing.T) {
 }
 
 func TestStandaloneMetadataDeploymentAndBindingCoexistence(t *testing.T) {
-	example, err := os.ReadFile(filepath.Join("..", "..", "examples", "standalone.yml.example"))
+	example, err := os.ReadFile(filepath.Join("..", "..", "examples", "standalone-ss-single.yml.example"))
 	if err != nil {
 		t.Fatal(err)
 	}

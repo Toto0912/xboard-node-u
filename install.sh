@@ -40,6 +40,7 @@ MACHINE_ID=""
 KERNEL_TYPE="${DEFAULT_KERNEL}"
 RELEASE_VERSION="${DEFAULT_RELEASE_VERSION}"
 HEALTH_PORT="${DEFAULT_HEALTH_PORT}"
+HEALTH_PORT_EXPLICIT=0
 RUNTIME_GOMEMLIMIT=""
 RUNTIME_GOGC=""
 BINARY_SOURCE=""
@@ -84,6 +85,7 @@ load_deployment() {
     for inspector in "$TMP_DIR/xbctl" "$CLI_PATH"; do
         [[ -x "$inspector" ]] || continue
         if parsed=$("$inspector" config deployment-port --config "$1" --credentials "$2" --working-dir "$SERVICE_WORK_DIR" --installed-config "$CONFIG_FILE" 2>"$TMP_DIR/probe.err"); then
+            cat "$TMP_DIR/probe.err" >&2
             break
         fi
         if ! grep -Fxq 'unknown config command: deployment-port' "$TMP_DIR/probe.err"; then
@@ -332,6 +334,7 @@ parse_args() {
                 ;;
             --health-port)
                 HEALTH_PORT="$2"
+                HEALTH_PORT_EXPLICIT=1
                 shift 2
                 ;;
             --gomemlimit)
@@ -593,6 +596,11 @@ validate_positive_int() {
 }
 
 validate_install_request() {
+    if ! [[ "$HEALTH_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$HEALTH_PORT > 65535 )); then
+        log_error "health-port must be between 0 and 65535"
+        exit 1
+    fi
+    HEALTH_PORT=$((10#$HEALTH_PORT))
     if [ "$MODE" = standalone ]; then
         if [ -n "$PANEL_URL" ] || [ -n "$TOKEN" ] || [ -n "$NODE_ID" ] || [ -n "$NODE_TYPE" ] || [ -n "$MACHINE_ID" ]; then
             log_error "Standalone mode does not accept --panel, --token, --node-id, --node-type, or --machine-id"
@@ -606,10 +614,6 @@ validate_install_request() {
     fi
     if [ -z "$TOKEN" ]; then
         log_error "Token is required"
-        exit 1
-    fi
-    if ! [[ "$HEALTH_PORT" =~ ^[0-9]+$ ]]; then
-        log_error "health-port must be a non-negative integer"
         exit 1
     fi
     case "$KERNEL_TYPE" in
@@ -739,7 +743,7 @@ write_standalone_example_config() {
 # SS 独立节点（sing-box）。将密码替换为自己的强密码。
 kernel:
   type: singbox
-  config_dir: /var/lib/xboard-node/standalone-ss
+  config_dir: /etc/xboard-node/data/standalone-ss
   log_level: warn
 standalone:
   enabled: true
@@ -755,13 +759,15 @@ standalone:
 log:
   level: info
   output: stdout
-health_port: 0
 EOF_STANDALONE
+    printf 'health_port: %s\n' "${2:-0}" >> "$1"
 }
 
 render_config() {
     if [ "$MODE" = standalone ]; then
-        write_standalone_example_config "$TMP_DIR/config.yml"
+        local standalone_port=0
+        if [[ "$HEALTH_PORT_EXPLICIT" == 1 ]]; then standalone_port=$HEALTH_PORT; fi
+        write_standalone_example_config "$TMP_DIR/config.yml" "$standalone_port"
         chmod 600 "$TMP_DIR/config.yml"
         "$TMP_DIR/xbctl" config metadata --config "$TMP_DIR/config.yml" --meta "$TMP_DIR/install-meta.json" --version "$RELEASE_VERSION" || {
             log_error "xbctl config metadata failed"
@@ -775,7 +781,6 @@ render_config() {
         --mode "$MODE"
         --panel-url "$PANEL_URL"
         --kernel "${KERNEL_TYPE:-singbox}"
-        --health-port "${HEALTH_PORT:-0}"
         --token "$TOKEN"
         --version "$RELEASE_VERSION"
         --output "$TMP_DIR/config.yml"
@@ -785,6 +790,9 @@ render_config() {
     )
     if [ -f "$CONFIG_FILE" ]; then
         init_args+=(--config "$CONFIG_FILE")
+    fi
+    if [[ "$HEALTH_PORT_EXPLICIT" == 1 || ! -f "$CONFIG_FILE" ]]; then
+        init_args+=(--health-port "$HEALTH_PORT")
     fi
     if [ -f "$CREDENTIALS_FILE" ]; then
         init_args+=(--credentials-in "$CREDENTIALS_FILE")
@@ -1058,6 +1066,7 @@ confirm_uninstall() {
 
 perform_uninstall() {
     confirm_uninstall
+    lock_installation
     if [ -f "$SERVICE_PATH" ]; then
         systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
         systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true

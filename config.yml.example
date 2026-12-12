@@ -17,10 +17,14 @@
 #       url: "https://panel.example.com"
 #       token: "api-key-1"
 #       node_id: 1
+#     kernel:
+#       config_dir: /etc/xboard-node/data/node-1
 #   - panel:
 #       url: "https://panel.example.com"
 #     machine:
 #       machine_id: 2
 #       token: "machine-token-2"
+#     kernel:
+#       config_dir: /etc/xboard-node/data/machine-2
 #     log:
 #       level: "debug"   # override for this instance only

@@ -139,12 +139,44 @@ func TestLiveVLESSRevocationLeavesOtherTCPAndUDPUsable(t *testing.T) {
 	original := k.box
 	swapped := *node
 	swapped.CustomRoutes = []map[string]any{{"ip_cidr": []string{"127.0.0.1/32"}, "outbound": "block"}}
+	// Counts follow the successful exchanges. A client read may precede the
+	// server counter update, including at the start of the next check.
+	expected := map[int][2]int64{}
+	addExchange := func(id int, up, down int64) {
+		v := expected[id]
+		expected[id] = [2]int64{v[0] + up, v[1] + down}
+	}
+	for _, u := range users {
+		addExchange(u.ID, 2+2+2+2+2, 2+2+32+2+32) // TCP, UDP, id, TCP, id
+	}
+	checkTotals := func(phase string) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for {
+			got, _, _, err := k.GetUserTraffic(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ok := true
+			for _, u := range users {
+				v, want := got[u.ID], expected[u.ID]
+				if v == want {
+					continue
+				}
+				if v[0] > want[0] || v[1] > want[1] || time.Now().After(deadline) {
+					t.Fatalf("%s user %d counters %v, want %v", phase, u.ID, v, want)
+				}
+				ok = false
+			}
+			if ok {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
 	checkSwap := func(target *model.NodeSpec, roster []model.UserSpec, blocked bool) {
 		t.Helper()
-		before, _, _, err := k.GetUserTraffic(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
+		checkTotals("before reload")
 		ordered := slices.Clone(roster)
 		slices.Reverse(ordered)
 		if err := k.Reload(target, ordered, kernel.TLSCert{}); err != nil {
@@ -153,15 +185,15 @@ func TestLiveVLESSRevocationLeavesOtherTCPAndUDPUsable(t *testing.T) {
 		if k.box != original || !roundtrip(opened[1][0]) || peerID(opened[1][1]) != udpBefore[1] {
 			t.Fatal("live account update caused routing reload to replace active streams")
 		}
-		after, _, _, err := k.GetUserTraffic(context.Background())
-		id := users[1].ID
-		if err != nil || after[id] != [2]int64{before[id][0] + 4, before[id][1] + 34} {
-			t.Fatalf("accounting during live exchange: %v -> %v (%v)", before[id], after[id], err)
-		}
+		addExchange(users[1].ID, 4, 34)
+		checkTotals("live exchange")
 		for _, udp := range []bool{false, true} {
 			if roundtrip(connect(users[1], udp)) == blocked {
 				t.Fatal("new connection did not follow updated routing")
 			}
+		}
+		if !blocked {
+			addExchange(users[1].ID, 4, 4)
 		}
 	}
 	if _, err := k.AddUsers([]model.UserSpec{extra}); err != nil {
@@ -186,10 +218,7 @@ func TestLiveVLESSRevocationLeavesOtherTCPAndUDPUsable(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkSwap(node, users, false)
-	before, _, _, err := k.GetUserTraffic(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	checkTotals("before block")
 	lock.Lock()
 	peerCount := len(peers)
 	lock.Unlock()
@@ -211,15 +240,10 @@ func TestLiveVLESSRevocationLeavesOtherTCPAndUDPUsable(t *testing.T) {
 	if afterPeers != peerCount {
 		t.Fatalf("UDP session changed: %d -> %d", peerCount, afterPeers)
 	}
-	traffic, _, _, err := k.GetUserTraffic(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, u := range users {
-		if traffic[u.ID] != [2]int64{before[u.ID][0] + 4, before[u.ID][1] + 4} {
-			t.Fatalf("routing update accounting: %v", traffic)
-		}
+		addExchange(u.ID, 4, 4)
 	}
+	checkTotals("after block")
 	for i, id := range udpBefore {
 		if peerID(opened[i][1]) != id {
 			t.Fatalf("UDP peer changed for user %d", i)

@@ -109,6 +109,15 @@ func (c *Config) IsStandalone() bool {
 	return c.Standalone != nil && c.Standalone.Enabled
 }
 
+// ValidateTLSMode checks the local certificate source without issuing a certificate.
+// Panel nodes may receive their certificates later from the control plane.
+func (node StandaloneNodeConfig) ValidateTLSMode(configured bool) error {
+	if node.TLS == 1 && !configured {
+		return fmt.Errorf("standalone.node.tls=1 requires TLS certificate source for %s; cert.cert_mode is none", node.Protocol)
+	}
+	return nil
+}
+
 func (c *Config) validateStandalone() error {
 	if c.Standalone == nil {
 		return fmt.Errorf("standalone config is required when standalone mode is enabled")
@@ -133,12 +142,16 @@ func (c *Config) validateStandalone() error {
 	if err := node.ValidateFallbacks(c.Kernel.Type); err != nil {
 		return err
 	}
+	if err := node.ValidateTLSMode(c.Cert.EffectiveMode() != "none"); err != nil {
+		id, _ := c.EffectiveInstanceID()
+		return fmt.Errorf("instance %q: %w", id, err)
+	}
 	if len(c.Standalone.Users) == 0 {
 		return fmt.Errorf("standalone.users must not be empty")
 	}
 
 	ids := make(map[int]struct{}, len(c.Standalone.Users))
-	uuids := make(map[string]struct{}, len(c.Standalone.Users))
+	uuids := make(map[string]int, len(c.Standalone.Users))
 	for i, user := range c.Standalone.Users {
 		if user.ID <= 0 {
 			return fmt.Errorf("standalone.users[%d].id must be positive", i)
@@ -149,11 +162,11 @@ func (c *Config) validateStandalone() error {
 		if _, exists := ids[user.ID]; exists {
 			return fmt.Errorf("standalone.users[%d].id duplicates %d", i, user.ID)
 		}
-		if _, exists := uuids[user.UUID]; exists {
-			return fmt.Errorf("standalone.users[%d].uuid duplicates %q", i, user.UUID)
+		if previous, exists := uuids[user.UUID]; exists {
+			return fmt.Errorf("standalone.users[%d].uuid duplicates standalone.users[%d].uuid", i, previous)
 		}
 		ids[user.ID] = struct{}{}
-		uuids[user.UUID] = struct{}{}
+		uuids[user.UUID] = i
 	}
 
 	return nil

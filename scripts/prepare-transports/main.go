@@ -4,22 +4,12 @@ package main
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
+
+	"github.com/cedar2025/xboard-node/scripts/internal/sources"
 )
 
 type dependency struct{ name, commit, patch, previouslyPatchedFile string }
-
-func git(dir string, args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("git %s: %w\n%s", strings.Join(args, " "), err, out)
-	}
-	return strings.TrimSpace(string(out)), nil
-}
 
 func prepare(dep dependency) error {
 	patch, err := filepath.Abs(filepath.Join("patches", dep.patch))
@@ -34,54 +24,53 @@ func prepare(dep dependency) error {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			return err
 		}
-		if _, err := git(dir, "init", "--quiet"); err != nil {
+		if _, err := sources.Git(dir, "init", "--quiet"); err != nil {
 			return err
 		}
-		if _, err := git(dir, "remote", "add", "origin", "https://github.com/SagerNet/"+dep.name+".git"); err != nil {
+		if _, err := sources.Git(dir, "remote", "add", "origin", "https://github.com/SagerNet/"+dep.name+".git"); err != nil {
 			return err
 		}
-		if _, err := git(dir, "fetch", "--depth", "1", "origin", dep.commit); err != nil {
+		if _, err := sources.Git(dir, "fetch", "--depth", "1", "origin", dep.commit); err != nil {
 			return err
 		}
-		if _, err := git(dir, "checkout", "--detach", "FETCH_HEAD"); err != nil {
+		if _, err := sources.Git(dir, "checkout", "--detach", "FETCH_HEAD"); err != nil {
 			return err
 		}
 	}
-	head, err := git(dir, "rev-parse", "HEAD")
+	head, err := sources.Git(dir, "rev-parse", "HEAD")
 	if err != nil {
 		return err
 	}
 	if head != dep.commit {
 		return fmt.Errorf("unexpected %s revision %s; expected %s (checkout left untouched)", dep.name, head, dep.commit)
 	}
-	if _, err := git(dir, "apply", "--reverse", "--check", patch); err == nil {
+	if _, err := sources.Git(dir, "apply", "--reverse", "--check", patch); err == nil {
 		return nil
 	}
 	args := []string{"apply"}
 	statusArgs := []string{"status", "--porcelain"}
 	// Older checkouts may already carry the first part of the patch.
 	if file := dep.previouslyPatchedFile; file != "" {
-		if _, err := git(dir, "apply", "--reverse", "--check", "--include="+file, patch); err == nil {
+		if _, err := sources.Git(dir, "apply", "--reverse", "--check", "--include="+file, patch); err == nil {
 			args = append(args, "--exclude="+file)
 			statusArgs = append(statusArgs, "--", ".", ":(exclude)"+file)
 		}
 	}
-	status, err := git(dir, statusArgs...)
+	status, err := sources.Git(dir, statusArgs...)
 	if err != nil {
 		return err
 	}
 	if status != "" {
 		return fmt.Errorf("%s contains changes; refusing to overwrite them", dep.name)
 	}
-	_, err = git(dir, append(args, patch)...)
+	_, err = sources.Git(dir, append(args, patch)...)
 	return err
 }
 
 func main() {
-	for _, dep := range []dependency{
-		{"sing-vmess", "f97239c0f17eb5f86b032be7631c423fd543227b", "sing-vmess-user-snapshot.patch", "service.go"},
-		{"sing-quic", "ffca1ff8aeb0dd69d056e7dafd71dd6f1948bc02", "sing-quic-tuic-users.patch", "tuic/service.go"},
-	} {
+	for _, k := range sources.Transports {
+		previous := map[string]string{"sing-vmess": "service.go", "sing-quic": "tuic/service.go"}
+		dep := dependency{k.Name, k.Revision, k.Patch, previous[k.Name]}
 		if err := prepare(dep); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)

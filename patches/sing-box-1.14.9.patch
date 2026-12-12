@@ -74,7 +74,7 @@ index e611ed5..3097a92 100644
  	Inbound
  	ConnectionHandler
 diff --git a/box.go b/box.go
-index 7d77557..3fe845c 100644
+index 7d77557..c060ea5 100644
 --- a/box.go
 +++ b/box.go
 @@ -254,6 +254,7 @@ func New(options Options) (*Box, error) {
@@ -85,6 +85,14 @@ index 7d77557..3fe845c 100644
  	internalServices = append(internalServices, referenceManager)
  	ntpOptions := common.PtrValueOrDefault(options.NTP)
  	var timeService *tls.TimeServiceWrapper
+@@ -600,6 +601,7 @@ func (s *Box) start() error {
+ 	if err != nil {
+ 		return err
+ 	}
++	s.router.PrepareLocalRules()
+ 	err = s.startInternalServices(adapter.StartStateStart)
+ 	if err != nil {
+ 		return err
 diff --git a/common/httpclient/manager.go b/common/httpclient/manager.go
 index 3981e53..c6894bc 100644
 --- a/common/httpclient/manager.go
@@ -140,16 +148,16 @@ index d42e5d9..a013a37 100644
  		return "AnyTLS"
  	case TypeOpenConnect:
 diff --git a/constant/version.go b/constant/version.go
-index 5a816a7..ed9e76a 100644
+index 5a816a7..c70e65f 100644
 --- a/constant/version.go
 +++ b/constant/version.go
 @@ -1,3 +1,3 @@
  package constant
  
 -var Version = "unknown"
-+var Version = "1.14.7-xboard.1"
++var Version = "1.14.9-xboard.1"
 diff --git a/dns/router.go b/dns/router.go
-index 9834ad6..829df42 100644
+index 9834ad6..0b17bcc 100644
 --- a/dns/router.go
 +++ b/dns/router.go
 @@ -52,6 +52,7 @@ type Router struct {
@@ -223,7 +231,29 @@ index 9834ad6..829df42 100644
  		if err != nil {
  			closeRules(newRules)
  			return nil, false, dnsRuleModeFlags{}, E.Cause(err, "parse dns rule[", i, "]")
-@@ -1052,6 +1056,7 @@ func (r *Router) lookupWithRulesType(ctx context.Context, rules []adapter.DNSRul
+@@ -235,6 +239,11 @@ func closeRules(rules []adapter.DNSRule) {
+ }
+ 
+ func (r *Router) ValidateRuleSetMetadataUpdate(tag string, metadata adapter.RuleSetMetadata) error {
++	return r.ValidateRuleSetMetadataUpdates(map[string]adapter.RuleSetMetadata{tag: metadata})
++}
++
++// Validate aliases against a single candidate view of the DNS rules.
++func (r *Router) ValidateRuleSetMetadataUpdates(overrides map[string]adapter.RuleSetMetadata) error {
+ 	if len(r.rawRules) == 0 {
+ 		return nil
+ 	}
+@@ -242,9 +251,6 @@ func (r *Router) ValidateRuleSetMetadataUpdate(tag string, metadata adapter.Rule
+ 	if router == nil {
+ 		return E.New("router service not found")
+ 	}
+-	overrides := map[string]adapter.RuleSetMetadata{
+-		tag: metadata,
+-	}
+ 	r.rulesAccess.RLock()
+ 	started := r.started
+ 	legacyDNSMode := r.legacyDNSMode
+@@ -1052,6 +1058,7 @@ func (r *Router) lookupWithRulesType(ctx context.Context, rules []adapter.DNSRul
  }
  
  type dnsExchangeContext struct {
@@ -231,7 +261,7 @@ index 9834ad6..829df42 100644
  	ctx           context.Context
  	rules         []adapter.DNSRule
  	legacyDNSMode bool
-@@ -1098,8 +1103,8 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg) (*dnsEx
+@@ -1098,8 +1105,8 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg) (*dnsEx
  		r.rulesAccess.RUnlock()
  		return nil, nil, E.New("dns router closed")
  	}
@@ -242,7 +272,7 @@ index 9834ad6..829df42 100644
  	r.rulesAccess.RUnlock()
  	r.logger.DebugContext(ctx, "exchange ", FormatQuestion(message.Question[0].String()))
  	ctx, metadata := adapter.ExtendContext(ctx)
-@@ -1119,6 +1124,7 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg) (*dnsEx
+@@ -1119,6 +1126,7 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg) (*dnsEx
  	edns0Option := message.IsEdns0()
  	metadata.QueryDNSSEC = edns0Option != nil && edns0Option.Do()
  	return &dnsExchangeContext{
@@ -250,7 +280,7 @@ index 9834ad6..829df42 100644
  		ctx:           ctx,
  		rules:         rules,
  		legacyDNSMode: legacyDNSMode,
-@@ -1271,6 +1277,7 @@ func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapte
+@@ -1271,6 +1279,7 @@ func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapte
  	if exchangeCtx == nil {
  		return earlyResponse, err
  	}
@@ -258,7 +288,7 @@ index 9834ad6..829df42 100644
  	ctx = exchangeCtx.ctx
  	var (
  		response  *mDNS.Msg
-@@ -1303,6 +1310,11 @@ func (r *Router) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options a
+@@ -1303,6 +1312,11 @@ func (r *Router) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options a
  		callback(earlyResponse, err)
  		return
  	}
@@ -270,7 +300,7 @@ index 9834ad6..829df42 100644
  	ctx = exchangeCtx.ctx
  	if options.Transport != nil {
  		transport := options.Transport
-@@ -1335,14 +1347,49 @@ func (r *Router) finishExchangeAsync(message *mDNS.Msg, options adapter.DNSQuery
+@@ -1335,14 +1349,49 @@ func (r *Router) finishExchangeAsync(message *mDNS.Msg, options adapter.DNSQuery
  	callback(response, nil)
  }
  
@@ -322,7 +352,7 @@ index 9834ad6..829df42 100644
  	r.rulesAccess.RUnlock()
  	var (
  		responseAddrs []netip.Addr
-@@ -1869,3 +1916,28 @@ func dnsRuleRace(rule option.DNSRule) bool {
+@@ -1869,3 +1918,28 @@ func dnsRuleRace(rule option.DNSRule) bool {
  		return false
  	}
  }
@@ -519,16 +549,16 @@ index 0000000..d4f5af2
 +	}
 +}
 diff --git a/go.mod b/go.mod
-index aef61f9..6ff6271 100644
+index 76855d8..c30dc74 100644
 --- a/go.mod
 +++ b/go.mod
 @@ -102,6 +102,7 @@ require (
  	github.com/dgryski/go-camellia v0.0.0-20191119043421-69a8a13fb23d // indirect
  	github.com/dgryski/go-metro v0.0.0-20180109044635-280f6062b5bc // indirect
- 	github.com/ebitengine/purego v0.10.0 // indirect
+ 	github.com/ebitengine/purego v0.11.3 // indirect
 +	github.com/enfein/mieru/v3 v3.29.0
  	github.com/florianl/go-nfqueue/v2 v2.1.0 // indirect
- 	github.com/fsnotify/fsnotify v1.9.0 // indirect
+ 	github.com/fsnotify/fsnotify v1.10.1 // indirect
  	github.com/fxamacker/cbor/v2 v2.9.0 // indirect
 diff --git a/include/registry.go b/include/registry.go
 index 9bb9220..4d6172a 100644
@@ -1986,6 +2016,70 @@ index 66bdcf0..88f56a9 100644
  	}
  	common.Close(source, destination)
  }
+diff --git a/route/network.go b/route/network.go
+index 8a34756..7e0fa9f 100644
+--- a/route/network.go
++++ b/route/network.go
+@@ -9,6 +9,7 @@ import (
+ 	"runtime"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"syscall"
+ 	"time"
+ 
+@@ -52,7 +53,8 @@ type NetworkManager struct {
+ 	endpoint                adapter.EndpointManager
+ 	inbound                 adapter.InboundManager
+ 	outbound                adapter.OutboundManager
+-	needWIFIState           bool
++	staticWIFI              bool
++	ruleSetWIFI             atomic.Bool
+ 	wifiMonitor             settings.WIFIMonitor
+ 	wifiState               adapter.WIFIState
+ 	networkEnvironment      uint64
+@@ -108,7 +110,7 @@ func NewNetworkManager(ctx context.Context, logger logger.ContextLogger, options
+ 		endpoint:          service.FromContext[adapter.EndpointManager](ctx),
+ 		inbound:           service.FromContext[adapter.InboundManager](ctx),
+ 		outbound:          service.FromContext[adapter.OutboundManager](ctx),
+-		needWIFIState:     hasRule(options.Rules, isWIFIRule) || hasDNSRule(dnsOptions.Rules, isWIFIDNSRule),
++		staticWIFI:        hasRule(options.Rules, isWIFIRule) || hasDNSRule(dnsOptions.Rules, isWIFIDNSRule),
+ 	}
+ 	if options.DefaultNetworkStrategy != nil {
+ 		if options.DefaultInterface != "" {
+@@ -214,7 +216,7 @@ func (r *NetworkManager) Start(stage adapter.StartStage, scope *adapter.Scope) e
+ 			}
+ 		}
+ 	case adapter.StartStatePostStart:
+-		if r.needWIFIState && !(r.platformInterface != nil && r.platformInterface.UsePlatformWIFIMonitor()) {
++		if r.NeedWIFIState() && !(r.platformInterface != nil && r.platformInterface.UsePlatformWIFIMonitor()) {
+ 			wifiMonitor, err := settings.NewWIFIMonitor(r.onWIFIStateChanged)
+ 			if err != nil {
+ 				if err != os.ErrInvalid {
+@@ -262,13 +264,7 @@ func (r *NetworkManager) Start(stage adapter.StartStage, scope *adapter.Scope) e
+ }
+ 
+ func (r *NetworkManager) Initialize(ruleSets []adapter.RuleSet) {
+-	for _, ruleSet := range ruleSets {
+-		metadata := ruleSet.Metadata()
+-		if metadata.ContainsWIFIRule {
+-			r.needWIFIState = true
+-			break
+-		}
+-	}
++	r.ruleSetWIFI.Store(slices.ContainsFunc(ruleSets, func(set adapter.RuleSet) bool { return set.Metadata().ContainsWIFIRule }))
+ }
+ 
+ func (r *NetworkManager) InterfaceFinder() control.InterfaceFinder {
+@@ -432,7 +428,7 @@ func (r *NetworkManager) PackageManager() tun.PackageManager {
+ }
+ 
+ func (r *NetworkManager) NeedWIFIState() bool {
+-	return r.needWIFIState
++	return r.staticWIFI || r.ruleSetWIFI.Load()
+ }
+ 
+ func (r *NetworkManager) WIFIState() adapter.WIFIState {
 diff --git a/route/reference.go b/route/reference.go
 index 2c24dde..5bb39a5 100644
 --- a/route/reference.go
@@ -2024,10 +2118,10 @@ index 2c24dde..5bb39a5 100644
  	clashMode := service.PtrFromContext[clashmode.Manager](m.ctx)
  	if clashMode != nil {
 diff --git a/route/route.go b/route/route.go
-index 282543f..095f1e7 100644
+index 729deba..88a82c9 100644
 --- a/route/route.go
 +++ b/route/route.go
-@@ -159,6 +159,15 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
+@@ -161,6 +161,15 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
  	metadata.RouteOutbound = selectedOutbound.Tag()
  	metadata.OutboundChain = chain
  	for _, tracker := range r.trackers {
@@ -2043,7 +2137,7 @@ index 282543f..095f1e7 100644
  		conn = tracker.RoutedConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
  	}
  	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
-@@ -318,6 +327,15 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
+@@ -320,6 +329,15 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
  	metadata.RouteOutbound = selectedOutbound.Tag()
  	metadata.OutboundChain = chain
  	for _, tracker := range r.trackers {
@@ -2059,7 +2153,7 @@ index 282543f..095f1e7 100644
  		conn = tracker.RoutedPacketConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
  	}
  	if metadata.FakeIP {
-@@ -335,7 +353,8 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
+@@ -337,7 +355,8 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
  }
  
  func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) adapter.PreMatchResult {
@@ -2069,7 +2163,7 @@ index 282543f..095f1e7 100644
  	metadata.PreMatch = true
  	continueResult := adapter.PreMatchResult{Action: adapter.PreMatchContinue}
  	packetDestination := metadata.Destination
-@@ -343,7 +362,7 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
+@@ -345,7 +364,7 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
  	if err != nil {
  		return continueResult
  	}
@@ -2078,7 +2172,7 @@ index 282543f..095f1e7 100644
  		metadata.ResetRuleCache()
  		if !currentRule.Match(&metadata) {
  			continue
-@@ -609,13 +628,15 @@ func (r *Router) matchRule(
+@@ -611,13 +630,15 @@ func (r *Router) matchRule(
  	selectedRule adapter.Rule, selectedRuleIndex int,
  	buffers []*buf.Buffer, packetBuffers []*N.PacketBuffer, fatalErr error,
  ) {
@@ -2096,7 +2190,7 @@ index 282543f..095f1e7 100644
  		if !currentRule.Match(metadata) {
  			continue
 diff --git a/route/router.go b/route/router.go
-index c10f121..913c005 100644
+index 333366f..eeee896 100644
 --- a/route/router.go
 +++ b/route/router.go
 @@ -28,6 +28,12 @@ import (
@@ -2158,16 +2252,25 @@ index c10f121..913c005 100644
  			ruleSetStartGroup.FastFail()
  			err := ruleSetStartGroup.Run(r.ctx)
  			monitor.Finish()
-@@ -200,7 +219,7 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+@@ -200,15 +219,10 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
  		}
- 		r.ruleSetUpdater = R.NewRuleSetUpdater(r.ctx, r.ruleSets)
+ 		r.ruleSetUpdater = R.NewRuleSetUpdater(r.ctx, r.logger, r.ruleSets)
  		if r.ruleSetUpdater != nil {
 -			scope.Add(r.ruleSetUpdater.Close)
 +			r.policyScope.Add(r.ruleSetUpdater.Close)
  		}
  		r.network.Initialize(r.ruleSets)
- 		for _, ruleSet := range r.ruleSets {
-@@ -235,7 +254,7 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+-		for _, ruleSet := range r.ruleSets {
+-			ruleSet.RegisterCallback(func(adapter.RuleSet) {
+-				r.updateRuleSetNeedFindProcess()
+-			})
+-		}
+-		r.updateRuleSetNeedFindProcess()
++		r.trackRuleSetRequirements()
+ 		if r.NeedFindProcess() || r.hasUpdatableRuleSet {
+ 			if r.platformInterface != nil && r.platformInterface.UsePlatformConnectionOwnerFinder() {
+ 				r.processSearcher = newPlatformSearcher(r.platformInterface)
+@@ -235,7 +249,7 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
  			r.processCache = processCache
  		}
  		for i, rule := range r.rules {
@@ -2176,7 +2279,7 @@ index c10f121..913c005 100644
  			monitor.Start("initialize rule[", i, "]")
  			err := rule.Start()
  			monitor.Finish()
-@@ -258,11 +277,36 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+@@ -258,11 +272,36 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
  }
  
  func (r *Router) RuleSet(tag string) (adapter.RuleSet, bool) {
@@ -2213,7 +2316,39 @@ index c10f121..913c005 100644
  	return r.rules
  }
  
-@@ -300,3 +344,131 @@ func (r *Router) ResetNetwork() {
+@@ -271,7 +310,30 @@ func (r *Router) AppendTracker(tracker adapter.ConnectionTracker) {
+ }
+ 
+ func (r *Router) NeedFindProcess() bool {
+-	return r.needFindProcess || r.ruleSetNeedFindProcess.Load()
++	generation := r
++	if next := r.replacement.Load(); next != nil {
++		generation = next
++	}
++	return r.needFindProcess || generation.ruleSetNeedFindProcess.Load()
++}
++
++// Each callback owns just its generation. Retiring readers cannot change
++// the process requirements of a later published policy.
++func (r *Router) trackRuleSetRequirements() {
++	for _, set := range r.ruleSets {
++		set.RegisterCallback(func(adapter.RuleSet) { r.updateRuleSetNeedFindProcess() })
++	}
++	r.updateRuleSetNeedFindProcess()
++}
++
++func (r *Router) checkPlatform(meta adapter.RuleSetMetadata) error {
++	if meta.ContainsProcessRule && r.processSearcher == nil {
++		return E.New("process lookup unavailable; retaining previous rule-set")
++	}
++	if meta.ContainsWIFIRule && !r.network.NeedWIFIState() {
++		return E.New("Wi-Fi monitoring requires a full restart; retaining previous rule-set")
++	}
++	return nil
+ }
+ 
+ func (r *Router) updateRuleSetNeedFindProcess() {
+@@ -300,3 +362,161 @@ func (r *Router) ResetNetwork() {
  		r.processSearcher.ResetCache()
  	}
  }
@@ -2224,6 +2359,23 @@ index c10f121..913c005 100644
 +	r.policyMu.RLock()
 +	defer r.policyMu.RUnlock()
 +	return r.ruleSetUpdater
++}
++
++// PrepareLocalRules deliberately runs only on full startup, never PreStart.
++func (r *Router) PrepareLocalRules() {
++	if u := r.ruleSetUpdater; u != nil {
++		if r.processSearcher == nil {
++			u.SetPlatformCheck(func(meta adapter.RuleSetMetadata) error {
++				if meta.ContainsProcessRule {
++					return E.New("process lookup unavailable; retaining previous rule-set")
++				}
++				return nil
++			})
++		}
++		u.PrepareLocal(false)
++		r.network.Initialize(r.ruleSets)
++		u.SetPlatformCheck(r.checkPlatform)
++	}
 +}
 +
 +// ReplaceRouting prepares a generation using the existing outbound and DNS
@@ -2254,10 +2406,7 @@ index c10f121..913c005 100644
 +		if err := set.StartContext(ctx, start); err != nil {
 +			return E.Cause(err, "prepare rule-set ", set.Name())
 +		}
-+		meta := set.Metadata()
-+		if meta.ContainsProcessRule || meta.ContainsWIFIRule {
-+			return ErrRouteRuntimeChange
-+		}
++
 +	}
 +	if hasRule(options.Rules, isProcessRule) || hasRule(options.Rules, isNeighborRule) || r.routeWiFi != hasRule(options.Rules, isWIFIRule) {
 +		return ErrRouteRuntimeChange
@@ -2271,10 +2420,19 @@ index c10f121..913c005 100644
 +			return err
 +		}
 +	}
-+	updater := R.NewRuleSetUpdater(child, next.ruleSets)
++	updater := R.NewRuleSetUpdater(child, r.logger, next.ruleSets)
 +	if updater != nil {
 +		scope.Add(updater.Close)
++		updater.PrepareLocal(true)
++		updater.SetPlatformCheck(r.checkPlatform)
 +	}
++	for _, set := range next.ruleSets {
++		meta := set.Metadata()
++		if meta.ContainsProcessRule || meta.ContainsWIFIRule {
++			return ErrRouteRuntimeChange
++		}
++	}
++	next.trackRuleSetRequirements()
 +	r.policyMu.Lock()
 +	if err := ctx.Err(); err != nil {
 +		r.policyMu.Unlock()
@@ -2345,9 +2503,677 @@ index c10f121..913c005 100644
 +	}
 +	return v.active.ValidateRuleSetMetadataUpdate(tag, metadata)
 +}
++
++func (v *generationDNSValidator) ValidateRuleSetMetadataUpdates(overrides map[string]adapter.RuleSetMetadata) error {
++	if !v.published.Load() {
++		return nil
++	}
++	return R.ValidateMetadataGroup(v.active, overrides)
++}
+diff --git a/route/rule/local_watch.go b/route/rule/local_watch.go
+new file mode 100755
+index 0000000..174e374
+--- /dev/null
++++ b/route/rule/local_watch.go
+@@ -0,0 +1,365 @@
++package rule
++
++import (
++	"crypto/sha256"
++	"errors"
++	"fmt"
++	"io"
++	"maps"
++	"path/filepath"
++	"slices"
++	"sync"
++	"time"
++
++	"github.com/sagernet/fswatch"
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing/common/logger"
++	"github.com/sagernet/sing/service"
++	"github.com/sagernet/sing/service/filemanager"
++)
++
++// During preparation only the synchronous reader can publish content.
++// Events coalesce in a one-slot mailbox until activation. Thereafter one
++// worker owns each path, including retries and every alias of that path.
++type localPath struct {
++	sets    []*LocalRuleSet
++	pending chan struct{}
++	failure string
++}
++
++func (p *localPath) signal() {
++	select {
++	case p.pending <- struct{}{}:
++	default:
++	}
++}
++
++type localRegistration struct {
++	*fswatch.Watcher
++	paths []string
++}
++
++type failedDirectory struct {
++	paths   []string
++	failure string
++}
++
++type localWatch struct {
++	log      logger.Logger
++	paths    map[string]*localPath
++	watchers []localRegistration
++	failed   map[string]failedDirectory
++	stop     chan struct{}
++	wg       sync.WaitGroup
++
++	mu sync.Mutex // protects watchers added during recovery
++}
++
++func newLocalWatch(log logger.Logger, sets []*LocalRuleSet, candidate bool) *localWatch {
++	w := &localWatch{log: log, paths: make(map[string]*localPath), stop: make(chan struct{})}
++	for _, set := range sets {
++		if !candidate && set.refs.Load() == 0 {
++			continue
++		}
++		p := w.paths[set.path]
++		if p == nil {
++			p = &localPath{pending: make(chan struct{}, 1)}
++			w.paths[set.path] = p
++		}
++		p.sets = append(p.sets, set)
++	}
++	if len(w.paths) == 0 {
++		return nil
++	}
++	paths := slices.Sorted(maps.Keys(w.paths))
++	if err := w.register(paths); err != nil {
++		groups := make(map[string][]string)
++		for _, path := range paths {
++			dir := filepath.Dir(path)
++			groups[dir] = append(groups[dir], path)
++		}
++		w.failed = make(map[string]failedDirectory)
++		for dir, group := range groups {
++			if len(groups) > 1 {
++				err = w.register(group)
++			}
++			if err != nil {
++				w.log.Error("watch rule-set directory ", dir, "; retrying: ", err)
++				w.failed[dir] = failedDirectory{group, err.Error()}
++			}
++		}
++	}
++	for _, p := range w.paths {
++		p.check(w.log)
++	}
++	return w
++}
++
++func (w *localWatch) open(paths []string) (*fswatch.Watcher, error) {
++	watcher, err := fswatch.NewWatcher(fswatch.Options{Path: paths, Logger: w.log, Callback: func(path string) {
++		if p := w.paths[path]; p != nil {
++			p.signal()
++		}
++	}})
++	if err != nil {
++		return nil, err
++	}
++	if err = watcher.Start(); err != nil {
++		_ = watcher.Close()
++		return nil, err
++	}
++	return watcher, nil
++}
++
++func (w *localWatch) register(paths []string) error {
++	watcher, err := w.open(paths)
++	if err != nil {
++		return err
++	}
++	w.mu.Lock()
++	select {
++	case <-w.stop:
++		w.mu.Unlock()
++		return watcher.Close()
++	default:
++		w.watchers = append(w.watchers, localRegistration{watcher, paths})
++		w.mu.Unlock()
++		return nil
++	}
++}
++
++// The callback reads w.paths even during handoff. Keep that map immutable
++// and filter a copy of each registration's path list instead.
++func (w *localWatch) referenced(paths []string) []string {
++	return slices.DeleteFunc(slices.Clone(paths), func(path string) bool { return len(w.paths[path].sets) == 0 })
++}
++
++// Called once after DNS publication, before any path or recovery workers.
++// The updater's activation barrier also keeps Close out of this handoff.
++func (w *localWatch) pruneRegistrations() {
++	kept := w.watchers[:0]
++	for _, old := range w.watchers {
++		paths := w.referenced(old.paths)
++		if len(paths) == len(old.paths) {
++			kept = append(kept, old)
++			continue
++		}
++		if len(paths) > 0 {
++			// Keep serving the original group if a narrower registration fails.
++			replacement, err := w.open(paths)
++			if err != nil {
++				w.log.Warn("retain existing rule-set watcher after resize failed: ", err)
++				kept = append(kept, old)
++				continue
++			}
++			kept = append(kept, localRegistration{replacement, paths})
++			// A pending debounce timer belongs to the old backend. Reconcile before
++			// closing it, while the replacement queues any subsequent edits.
++			for _, path := range paths {
++				w.paths[path].check(w.log)
++			}
++		}
++		if err := old.Close(); err != nil {
++			w.log.Warn("close unused rule-set watcher: ", err)
++		}
++	}
++	clear(w.watchers[len(kept):])
++	w.watchers = kept
++}
++
++func (w *localWatch) activate() bool {
++	used := false
++	for _, p := range w.paths {
++		p.sets = slices.DeleteFunc(p.sets, func(s *LocalRuleSet) bool { return s.refs.Load() == 0 })
++		if len(p.sets) > 0 {
++			used = true
++		}
++	}
++	if !used {
++		return false
++	}
++	w.pruneRegistrations()
++	// Finalize all groups before launching workers. Each recovery receives
++	// its own paths and last error, never a reference to the registry.
++	for dir, group := range w.failed {
++		group.paths = w.referenced(group.paths)
++		if len(group.paths) == 0 {
++			delete(w.failed, dir)
++		} else {
++			w.failed[dir] = group
++		}
++	}
++	for _, p := range w.paths {
++		if len(p.sets) > 0 {
++			w.wg.Go(func() { p.run(w) })
++		}
++	}
++	for dir, group := range w.failed {
++		w.wg.Go(func() { w.recoverDirectory(dir, group.paths, group.failure) })
++	}
++	return true
++}
++
++func (w *localWatch) close() error {
++	close(w.stop)
++	w.mu.Lock()
++	watchers := w.watchers
++	w.mu.Unlock()
++	var err error
++	for _, watcher := range watchers {
++		err = errors.Join(err, watcher.Close())
++	}
++	w.wg.Wait()
++	return err
++}
++
++func nextRetry(d time.Duration) time.Duration { return min(30*time.Second, max(time.Second, 2*d)) }
++
++func (w *localWatch) recoverDirectory(dir string, paths []string, failure string) {
++	for delay := time.Second; ; delay = nextRetry(delay) {
++		select {
++		case <-w.stop:
++			return
++		case <-time.After(delay):
++		}
++		if err := w.register(paths); err != nil {
++			if err.Error() != failure {
++				failure = err.Error()
++				w.log.Error("watch rule-set directory ", dir, ", retrying: ", err)
++			}
++			continue
++		}
++		w.log.Info("watch rule-set directory recovered: ", dir)
++		for _, path := range paths {
++			w.paths[path].signal()
++		}
++		return
++	}
++}
++
++func (p *localPath) run(w *localWatch) {
++	var delay time.Duration
++	var retry <-chan time.Time
++	schedule := func() {
++		delay = nextRetry(delay)
++		retry = time.After(delay)
++	}
++	if p.failure != "" {
++		schedule()
++	}
++	for {
++		select {
++		case <-w.stop:
++			return
++		case <-p.pending:
++		case <-retry:
++		}
++		select {
++		case <-w.stop:
++			return
++		default:
++		}
++		p.check(w.log)
++		if p.failure != "" {
++			schedule()
++		} else {
++			delay = 0
++			retry = nil
++		}
++	}
++}
++
++func (p *localPath) check(log logger.Logger) {
++	err := p.refresh()
++	if err == nil {
++		if p.failure != "" {
++			log.Info("rule-set recovered: ", p.sets[0].path)
++			p.failure = ""
++		}
++		return
++	}
++	key := err.Error()
++	if p.failure != key {
++		tags := make([]string, len(p.sets))
++		for i, s := range p.sets {
++			tags[i] = s.tag
++		}
++		log.Error("reload rule-set ", p.sets[0].path, " ", fmt.Sprint(tags), ": ", err)
++		p.failure = key
++	}
++}
++
++func (p *localPath) refresh() error {
++	first := p.sets[0]
++	f, err := filemanager.Open(first.ctx, first.path)
++	if err != nil {
++		return err
++	}
++	defer f.Close()
++	h := sha256.New()
++	if _, err = io.Copy(h, f); err != nil {
++		return err
++	}
++	digest := [sha256.Size]byte(h.Sum(nil))
++	if !slices.ContainsFunc(p.sets, func(s *LocalRuleSet) bool { return digest != s.digest }) {
++		return nil
++	}
++	// Materialize changed bytes only. An in-place writer may have changed
++	// the open file since hashing; never associate those bytes with the old hash.
++	if _, err = f.Seek(0, io.SeekStart); err != nil {
++		return err
++	}
++	data, err := io.ReadAll(f)
++	if err != nil {
++		return err
++	}
++	if sha256.Sum256(data) != digest {
++		return errors.New("file changed while reading")
++	}
++	// Stage every changed alias. A later parse, DNS or platform error must
++	// not leave a successful prefix installed or advance its digest.
++	contents := make([]*ruleSetContent, len(p.sets))
++	overrides := make(map[string]adapter.RuleSetMetadata, len(p.sets))
++	for i, s := range p.sets {
++		if s.digest == digest {
++			overrides[s.tag] = s.Metadata()
++			continue
++		}
++		decoded, err := s.decode(data)
++		if err != nil {
++			return fmt.Errorf("%s: %w", s.tag, err)
++		}
++		plain, err := decoded.Upgrade()
++		if err != nil {
++			return fmt.Errorf("%s: %w", s.tag, err)
++		}
++		contents[i], err = s.compile(plain.Rules)
++		if err != nil {
++			return fmt.Errorf("%s: %w", s.tag, err)
++		}
++		overrides[s.tag] = contents[i].metadata
++	}
++	validator := service.FromContext[adapter.DNSRuleSetUpdateValidator](first.ctx)
++	if err := ValidateMetadataGroup(validator, overrides); err != nil {
++		return err
++	}
++	for i, s := range p.sets {
++		if contents[i] != nil && s.checkPlatform != nil {
++			if err := s.checkPlatform(contents[i].metadata); err != nil {
++				return fmt.Errorf("%s: %w", s.tag, err)
++			}
++		}
++	}
++	for i, s := range p.sets {
++		if contents[i] != nil {
++			s.content.Store(contents[i])
++			s.digest = digest
++		}
++	}
++	for i, s := range p.sets {
++		if contents[i] != nil {
++			s.notifyUpdate()
++		}
++	}
++	return nil
++}
+diff --git a/route/rule/local_watch_test.go b/route/rule/local_watch_test.go
+new file mode 100755
+index 0000000..ec2e1d9
+--- /dev/null
++++ b/route/rule/local_watch_test.go
+@@ -0,0 +1,284 @@
++package rule
++
++import (
++	"bytes"
++	"context"
++	"fmt"
++	"os"
++	"path/filepath"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/common/srs"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/logger"
++)
++
++func TestLocalWatchSnapshots(t *testing.T) {
++	for _, format := range []string{"source", "binary"} {
++		t.Run(format, func(t *testing.T) {
++			dir := t.TempDir()
++			path := filepath.Join(dir, "set")
++			opts := option.RuleSet{Type: "local", Format: format, LocalOptions: option.LocalRuleSet{Path: path}}
++			log := logger.NOP()
++			load := func(tag string) (*LocalRuleSet, error) { return NewLocalRuleSet(context.Background(), log, tag, opts) }
++			write := func(host string, atomic bool) {
++				data := []byte("invalid")
++				if host != "" {
++					data = []byte(fmt.Sprintf(`{"version":3,"rules":[{"domain":"%s"}]}`, host))
++					if format == "binary" {
++						var buf bytes.Buffer
++						if err := srs.Write(&buf, option.PlainRuleSet{Rules: []option.HeadlessRule{{Type: C.RuleTypeDefault, DefaultOptions: option.DefaultHeadlessRule{Domain: []string{host}}}}}, C.RuleSetVersionCurrent); err != nil {
++							t.Fatal(err)
++						}
++						data = buf.Bytes()
++					}
++				}
++				dest := path
++				if atomic {
++					dest += ".new"
++				}
++				if err := os.WriteFile(dest, data, 0600); err != nil {
++					t.Fatal(err)
++				}
++				stamp := time.Unix(100000, 0)
++				if err := os.Chtimes(dest, stamp, stamp); err != nil {
++					t.Fatal(err)
++				}
++				if atomic {
++					if err := os.Rename(dest, path); err != nil {
++						t.Fatal(err)
++					}
++				}
++			}
++			if _, err := load("missing"); err == nil {
++				t.Fatal("accepted missing file")
++			}
++			write("", false)
++			if _, err := load("broken"); err == nil {
++				t.Fatal("accepted corrupt file")
++			}
++			write("a.example", false)
++			a, err := load("a")
++			if err != nil {
++				t.Fatal(err)
++			}
++			b, err := load("b")
++			if err != nil {
++				t.Fatal(err)
++			}
++			a.IncRef()
++			b.IncRef()
++			u := NewRuleSetUpdater(context.Background(), log, []adapter.RuleSet{a, b})
++			defer u.Close()
++			before := a.loadContent()
++			u.PrepareLocal(true)
++			if before != a.loadContent() {
++				t.Fatal("unchanged file recompiled")
++			}
++			p := u.local.paths[path]
++			if len(u.local.paths) != 1 || len(p.sets) != 2 {
++				t.Fatal("alias grouping")
++			}
++			matches := func(s *LocalRuleSet, host string) bool { return s.Match(&adapter.InboundContext{Domain: host}) }
++			write("", true)
++			p.check(log)
++			if p.failure == "" || !matches(a, "a.example") || !matches(b, "a.example") {
++				t.Fatal("lost snapshot")
++			}
++			write("a.example", false)
++			p.check(log)
++			if p.failure != "" {
++				t.Fatal(p.failure)
++			}
++			info, err := os.Stat(path)
++			if err != nil {
++				t.Fatal(err)
++			}
++			entered, release := make(chan struct{}), make(chan struct{})
++			unblock := sync.OnceFunc(func() { close(release) })
++			defer unblock()
++			a.RegisterCallback(func(adapter.RuleSet) {
++				if matches(a, "b.example") {
++					close(entered)
++					<-release
++				}
++			})
++			write("b.example", false)
++			changed, err := os.Stat(path)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if changed.Size() != info.Size() || !changed.ModTime().Equal(info.ModTime()) {
++				t.Fatal("fixture size or timestamp changed")
++			}
++			p.signal()
++			if !matches(a, "a.example") {
++				t.Fatal("candidate callback ran before publication")
++			}
++			u.Start()
++			u.Start()
++			u.Pause()
++			if u.done != nil || len(u.local.watchers) != 1 {
++				t.Fatal("unexpected queue or duplicate watcher")
++			}
++			select {
++			case <-entered:
++			case <-time.After(time.Second):
++				t.Fatal("missed B")
++			}
++			write("c.example", true)
++			p.signal()
++			unblock()
++			deadline := time.Now().Add(2 * time.Second)
++			for !matches(a, "c.example") || !matches(b, "c.example") {
++				if time.Now().After(deadline) {
++					t.Fatal("did not converge to C")
++				}
++				time.Sleep(time.Millisecond)
++			}
++			if err := u.Close(); err != nil {
++				t.Fatal(err)
++			}
++			u.Start()
++			p.signal()
++			if err := u.Close(); err != nil {
++				t.Fatal(err)
++			}
++			if matches(a, "b.example") || matches(b, "b.example") {
++				t.Fatal("stale completion")
++			}
++		})
++	}
++}
++
++func TestLocalWatchRetryAndClose(t *testing.T) {
++	if NewRuleSetUpdater(context.Background(), logger.NOP(), []adapter.RuleSet{&LocalRuleSet{}}) != nil {
++		t.Fatal("inline updater")
++	}
++	var d time.Duration
++	for _, seconds := range []int{1, 2, 4, 8, 16, 30, 30} {
++		d = nextRetry(d)
++		if d != time.Duration(seconds)*time.Second {
++			t.Fatal(d)
++		}
++	}
++	dir := t.TempDir()
++	path := filepath.Join(dir, "missing", "set")
++	s := &LocalRuleSet{path: path, ctx: context.Background()}
++	s.IncRef()
++	u := NewRuleSetUpdater(s.ctx, logger.NOP(), []adapter.RuleSet{s})
++	u.Start()
++	u.Start()
++	if len(u.local.failed) != 1 {
++		t.Fatal("expected retry")
++	}
++	var wg sync.WaitGroup
++	for range 8 {
++		wg.Go(func() { u.Pause(); u.Start(); _ = u.Close() })
++	}
++	wg.Wait()
++	u.Start()
++	if !u.closed || len(u.local.watchers) != 0 {
++		t.Fatal("restarted closed updater")
++	}
++}
++
++func TestLocalWatchCloseDrainsCallback(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "rules.json")
++	write := func(host string) {
++		if err := os.WriteFile(path, []byte(fmt.Sprintf(`{"version":3,"rules":[{"domain":"%s"}]}`, host)), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	write("first.example")
++	log := logger.NOP()
++	s, err := NewLocalRuleSet(context.Background(), log, "set", option.RuleSet{Type: "local", Format: "source", LocalOptions: option.LocalRuleSet{Path: path}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	s.IncRef()
++	u := NewRuleSetUpdater(s.ctx, log, []adapter.RuleSet{s})
++	defer u.Close()
++	entered, release := make(chan struct{}), make(chan struct{})
++	unblock := sync.OnceFunc(func() { close(release) })
++	defer unblock()
++	s.RegisterCallback(func(adapter.RuleSet) { close(entered); <-release })
++	u.Start()
++	p := u.local.paths[path]
++	write("second.example")
++	p.signal()
++	select {
++	case <-entered:
++	case <-time.After(2 * time.Second):
++		t.Fatal("callback did not start")
++	}
++	done := make(chan struct{})
++	go func() { _ = u.Close(); close(done) }()
++	<-u.local.stop
++	select {
++	case <-done:
++		t.Fatal("returned before callback drained")
++	default:
++	}
++	write("third.example")
++	p.signal()
++	unblock()
++	select {
++	case <-done:
++	case <-time.After(2 * time.Second):
++		t.Fatal("close did not return")
++	}
++	u.Start()
++	if !s.Match(&adapter.InboundContext{Domain: "second.example"}) {
++		t.Fatal("published after close")
++	}
++}
++
++// A write can land after candidate preparation but before DNS references
++// are finalized. Retiring the broader watcher must not discard that write.
++func TestLocalWatchShrinkHandoff(t *testing.T) {
++	log := logger.NOP()
++	ctx := context.Background()
++	makeSet := func(tag string) *LocalRuleSet {
++		path := filepath.Join(t.TempDir(), "rules.json")
++		if err := os.WriteFile(path, []byte(`{"version":3,"rules":[{"domain":"old.example"}]}`), 0600); err != nil {
++			t.Fatal(err)
++		}
++		set, err := NewLocalRuleSet(ctx, log, tag, option.RuleSet{Type: "local", Format: "source", LocalOptions: option.LocalRuleSet{Path: path}})
++		if err != nil {
++			t.Fatal(err)
++		}
++		return set
++	}
++	active, unused := makeSet("dns-only"), makeSet("unused")
++	u := NewRuleSetUpdater(ctx, log, []adapter.RuleSet{active, unused})
++	defer u.Close()
++	u.PrepareLocal(true)
++	if len(u.local.watchers) != 1 || len(u.local.watchers[0].paths) != 2 {
++		t.Fatal("missing candidate coverage")
++	}
++	active.IncRef()
++	if err := os.WriteFile(active.path, []byte(`{"version":3,"rules":[{"domain":"new.example"}]}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	u.Start()
++	if !active.Match(&adapter.InboundContext{Domain: "new.example"}) {
++		t.Fatal("lost edit during handoff")
++	}
++	if len(u.local.watchers) != 1 || len(u.local.watchers[0].paths) != 1 || u.local.watchers[0].paths[0] != active.path {
++		t.Fatal("incorrect narrowed registration")
++	}
++	u.Pause()
++	u.Start()
++	if err := u.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if err := u.Close(); err != nil {
++		t.Fatal(err)
++	}
++	u.Start()
++}
 diff --git a/route/rule/publication_cache_test.go b/route/rule/publication_cache_test.go
 new file mode 100644
-index 0000000..f3f3f6e
+index 0000000..1595cd3
 --- /dev/null
 +++ b/route/rule/publication_cache_test.go
 @@ -0,0 +1,106 @@
@@ -2424,7 +3250,7 @@ index 0000000..f3f3f6e
 +			ctx := service.ContextWith(context.Background(), p)
 +			logger := log.NewNOPFactory().Logger()
 +			set := &RemoteRuleSet{ctx: ctx, tag: "test", url: server.URL, urlHash: hash, logger: logger, httpClient: server.Client(), cacheFile: cache, lastEtag: "old", lastUpdated: old.LastUpdated, updateInterval: 24 * time.Hour, options: option.RuleSet{Format: "source"}}
-+			updater := NewRuleSetUpdater(ctx, []adapter.RuleSet{set})
++			updater := NewRuleSetUpdater(ctx, logger, []adapter.RuleSet{set})
 +			updater.Start()
 +			defer updater.Close()
 +			select {
@@ -2457,11 +3283,204 @@ index 0000000..f3f3f6e
 +		})
 +	}
 +}
+diff --git a/route/rule/rule_set.go b/route/rule/rule_set.go
+index 4eb2465..c42de44 100644
+--- a/route/rule/rule_set.go
++++ b/route/rule/rule_set.go
+@@ -102,3 +102,21 @@ func validateRuleSetMetadataUpdate(ctx context.Context, tag string, metadata ada
+ 	}
+ 	return validator.ValidateRuleSetMetadataUpdate(tag, metadata)
+ }
++
++// ValidateMetadataGroup keeps compatibility with single-tag validators used by embedders.
++func ValidateMetadataGroup(v adapter.DNSRuleSetUpdateValidator, overrides map[string]adapter.RuleSetMetadata) error {
++	if v == nil {
++		return nil
++	}
++	if batch, ok := v.(interface {
++		ValidateRuleSetMetadataUpdates(map[string]adapter.RuleSetMetadata) error
++	}); ok {
++		return batch.ValidateRuleSetMetadataUpdates(overrides)
++	}
++	for tag, meta := range overrides {
++		if err := v.ValidateRuleSetMetadataUpdate(tag, meta); err != nil {
++			return err
++		}
++	}
++	return nil
++}
+diff --git a/route/rule/rule_set_local.go b/route/rule/rule_set_local.go
+index f0aeadb..8cab64b 100644
+--- a/route/rule/rule_set_local.go
++++ b/route/rule/rule_set_local.go
+@@ -1,7 +1,10 @@
+ package rule
+ 
+ import (
++	"bytes"
+ 	"context"
++	"crypto/sha256"
++	"io"
+ 	"path/filepath"
+ 	"strings"
+ 	"sync"
+@@ -24,15 +27,17 @@ import (
+ var _ adapter.RuleSet = (*LocalRuleSet)(nil)
+ 
+ type LocalRuleSet struct {
+-	ctx        context.Context
+-	logger     logger.Logger
+-	tag        string
+-	content    atomic.Pointer[ruleSetContent]
+-	fileFormat string
+-	path       string
+-	access     sync.Mutex
+-	callbacks  list.List[adapter.RuleSetUpdateCallback]
+-	refs       atomic.Int32
++	ctx           context.Context
++	logger        logger.Logger
++	tag           string
++	content       atomic.Pointer[ruleSetContent]
++	digest        [sha256.Size]byte
++	checkPlatform func(adapter.RuleSetMetadata) error
++	fileFormat    string
++	path          string
++	access        sync.Mutex
++	callbacks     list.List[adapter.RuleSetUpdateCallback]
++	refs          atomic.Int32
+ }
+ 
+ func NewLocalRuleSet(ctx context.Context, logger logger.Logger, tag string, options option.RuleSet) (*LocalRuleSet, error) {
+@@ -74,70 +79,93 @@ func (s *LocalRuleSet) StartContext(ctx context.Context, startContext *adapter.H
+ 	return nil
+ }
+ 
+-func (s *LocalRuleSet) updateOnce() {
+-	err := s.reloadFile()
+-	if err != nil {
+-		s.logger.Error(E.Cause(err, "reload rule-set ", s.tag))
+-	} else {
+-		s.Cleanup()
+-	}
+-}
+-
+ func (s *LocalRuleSet) reloadFile() error {
+-	var ruleSet option.PlainRuleSetCompat
+-	switch s.fileFormat {
+-	case C.RuleSetFormatSource, "":
+-		content, err := filemanager.ReadFile(s.ctx, s.path)
++	// Stream initial SRS loads, including any trailing bytes the decoder
++	// leaves unread, so the digest covers the entire file without buffering it.
++	if s.fileFormat == C.RuleSetFormatBinary {
++		f, err := filemanager.Open(s.ctx, s.path)
+ 		if err != nil {
+ 			return err
+ 		}
+-		ruleSet, err = json.UnmarshalExtended[option.PlainRuleSetCompat](content)
++		defer f.Close()
++		h := sha256.New()
++		decoded, err := srs.Read(io.TeeReader(f, h), false)
+ 		if err != nil {
+ 			return err
+ 		}
+-
+-	case C.RuleSetFormatBinary:
+-		setFile, err := filemanager.Open(s.ctx, s.path)
+-		if err != nil {
+-			return err
+-		}
+-		defer setFile.Close()
+-		ruleSet, err = srs.Read(setFile, false)
+-		if err != nil {
++		if _, err = io.Copy(h, f); err != nil {
+ 			return err
+ 		}
++		return s.applyDecoded(decoded, [sha256.Size]byte(h.Sum(nil)))
++	}
++	data, err := filemanager.ReadFile(s.ctx, s.path)
++	if err != nil {
++		return err
++	}
++	decoded, err := s.decode(data)
++	if err != nil {
++		return err
++	}
++	return s.applyDecoded(decoded, sha256.Sum256(data))
++}
++
++func (s *LocalRuleSet) decode(data []byte) (option.PlainRuleSetCompat, error) {
++	var ruleSet option.PlainRuleSetCompat
++	var err error
++	switch s.fileFormat {
++	case C.RuleSetFormatSource, "":
++		ruleSet, err = json.UnmarshalExtended[option.PlainRuleSetCompat](data)
++	case C.RuleSetFormatBinary:
++		ruleSet, err = srs.Read(bytes.NewReader(data), false)
+ 	default:
+-		return E.New("unknown rule-set format: ", s.fileFormat)
++		return ruleSet, E.New("unknown rule-set format: ", s.fileFormat)
+ 	}
++	return ruleSet, err
++}
++
++func (s *LocalRuleSet) applyDecoded(ruleSet option.PlainRuleSetCompat, digest [sha256.Size]byte) error {
+ 	plainRuleSet, err := ruleSet.Upgrade()
+ 	if err != nil {
+ 		return err
+ 	}
+-	return s.reloadRules(plainRuleSet.Rules)
++	if err = s.reloadRules(plainRuleSet.Rules); err != nil {
++		return err
++	}
++	s.digest = digest
++	return nil
+ }
+ 
+-func (s *LocalRuleSet) reloadRules(headlessRules []option.HeadlessRule) error {
++func (s *LocalRuleSet) compile(headlessRules []option.HeadlessRule) (*ruleSetContent, error) {
+ 	rules := make([]adapter.HeadlessRule, len(headlessRules))
+ 	var err error
+ 	for i, ruleOptions := range headlessRules {
+ 		rules[i], err = NewHeadlessRule(s.ctx, ruleOptions)
+ 		if err != nil {
+-			return E.Cause(err, "parse rule_set.rules.[", i, "]")
++			return nil, E.Cause(err, "parse rule_set.rules.[", i, "]")
+ 		}
+ 	}
+-	metadata := buildRuleSetMetadata(headlessRules)
+-	err = validateRuleSetMetadataUpdate(s.ctx, s.tag, metadata)
++	return &ruleSetContent{rules: rules, metadata: buildRuleSetMetadata(headlessRules)}, nil
++}
++
++func (s *LocalRuleSet) reloadRules(headlessRules []option.HeadlessRule) error {
++	content, err := s.compile(headlessRules)
+ 	if err != nil {
+ 		return err
+ 	}
+-	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
++	if err = validateRuleSetMetadataUpdate(s.ctx, s.tag, content.metadata); err != nil {
++		return err
++	}
++	s.content.Store(content)
++	s.notifyUpdate()
++	return nil
++}
++func (s *LocalRuleSet) notifyUpdate() {
+ 	s.access.Lock()
+ 	callbacks := s.callbacks.Array()
+ 	s.access.Unlock()
+ 	for _, callback := range callbacks {
+ 		callback(s)
+ 	}
+-	return nil
+ }
+ 
+ func (s *LocalRuleSet) Metadata() adapter.RuleSetMetadata {
 diff --git a/route/rule/rule_set_remote.go b/route/rule/rule_set_remote.go
-index a3d8bca..a3b5e45 100644
+index a3d8bca..27f2c13 100644
 --- a/route/rule/rule_set_remote.go
 +++ b/route/rule/rule_set_remote.go
-@@ -32,25 +32,29 @@ import (
+@@ -32,25 +32,30 @@ import (
  var _ adapter.RuleSet = (*RemoteRuleSet)(nil)
  
  type RemoteRuleSet struct {
@@ -2484,6 +3503,7 @@ index a3d8bca..a3b5e45 100644
 -	access         sync.Mutex
 -	callbacks      list.List[adapter.RuleSetUpdateCallback]
 -	refs           atomic.Int32
++	checkPlatform   func(adapter.RuleSetMetadata) error
 +	ctx             context.Context
 +	cancel          context.CancelFunc
 +	logger          logger.ContextLogger
@@ -2510,7 +3530,7 @@ index a3d8bca..a3b5e45 100644
  }
  
  func NewRemoteRuleSet(ctx context.Context, logger logger.ContextLogger, tag string, options option.RuleSet) (*RemoteRuleSet, error) {
-@@ -92,18 +96,115 @@ func (s *RemoteRuleSet) String() string {
+@@ -92,18 +97,115 @@ func (s *RemoteRuleSet) String() string {
  	return s.content.Load().String()
  }
  
@@ -2627,7 +3647,7 @@ index a3d8bca..a3b5e45 100644
  				s.logger.Info("cached rule-set was downloaded from another URL, will refetch")
  			} else {
  				err = s.loadBytes(savedSet.Content)
-@@ -118,6 +219,19 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
+@@ -118,6 +220,19 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
  	}
  	var loadedFromInitialPath bool
  	if s.lastUpdated.IsZero() && s.initialPath != "" {
@@ -2647,7 +3667,7 @@ index a3d8bca..a3b5e45 100644
  		var content []byte
  		content, err = filemanager.ReadFile(s.ctx, s.initialPath)
  		if err == nil {
-@@ -127,10 +241,13 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
+@@ -127,10 +242,13 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
  			s.logger.Warn(E.Cause(err, "load initial rule-set from ", s.initialPath))
  		} else {
  			loadedFromInitialPath = true
@@ -2662,7 +3682,7 @@ index a3d8bca..a3b5e45 100644
  		if err != nil {
  			return E.Cause(err, "initial rule-set: ", s.tag)
  		}
-@@ -174,6 +291,21 @@ func (s *RemoteRuleSet) UnregisterCallback(element *list.Element[adapter.RuleSet
+@@ -174,6 +292,21 @@ func (s *RemoteRuleSet) UnregisterCallback(element *list.Element[adapter.RuleSet
  	s.callbacks.Remove(element)
  }
  
@@ -2684,7 +3704,19 @@ index a3d8bca..a3b5e45 100644
  func (s *RemoteRuleSet) loadBytes(content []byte) error {
  	var (
  		ruleSet option.PlainRuleSetCompat
-@@ -219,8 +351,8 @@ func (s *RemoteRuleSet) loadBytes(content []byte) error {
+@@ -209,6 +342,11 @@ func (s *RemoteRuleSet) loadBytes(content []byte) error {
+ 	if err != nil {
+ 		return err
+ 	}
++	if s.checkPlatform != nil {
++		if err = s.checkPlatform(metadata); err != nil {
++			return err
++		}
++	}
+ 	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
+ 	s.access.Lock()
+ 	callbacks := s.callbacks.Array()
+@@ -219,8 +357,8 @@ func (s *RemoteRuleSet) loadBytes(content []byte) error {
  	return nil
  }
  
@@ -2695,7 +3727,7 @@ index a3d8bca..a3b5e45 100644
  	if err != nil {
  		s.logger.Error("fetch rule-set ", s.tag, ": ", err)
  	} else {
-@@ -228,7 +360,13 @@ func (s *RemoteRuleSet) updateOnce() {
+@@ -228,7 +366,13 @@ func (s *RemoteRuleSet) updateOnce() {
  	}
  }
  
@@ -2710,7 +3742,7 @@ index a3d8bca..a3b5e45 100644
  	s.logger.Debug("updating rule-set ", s.tag, " from URL: ", s.url)
  	request, err := http.NewRequest("GET", s.url, nil)
  	if err != nil {
-@@ -237,7 +375,7 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
+@@ -237,61 +381,101 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
  	if s.lastEtag != "" {
  		request.Header.Set("If-None-Match", s.lastEtag)
  	}
@@ -2718,8 +3750,21 @@ index a3d8bca..a3b5e45 100644
 +	if updater != nil {
  		defer s.httpClient.CloseIdleConnections()
  	}
++	// Keep the client deadline visible here even when a transport ends
++	// a canceled response with a clean EOF instead of a read error.
++	if timeout := s.httpClient.Timeout; timeout > 0 {
++		var cancel context.CancelFunc
++		ctx, cancel = context.WithTimeout(ctx, timeout)
++		defer cancel()
++	}
  	response, err := s.httpClient.Do(request.WithContext(ctx))
-@@ -248,50 +386,75 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
+ 	if err != nil {
+ 		return err
+ 	}
+ 	defer response.Body.Close()
++	if err := ctx.Err(); err != nil {
++		return err
++	}
  	switch response.StatusCode {
  	case http.StatusOK:
  	case http.StatusNotModified:
@@ -2764,6 +3809,11 @@ index a3d8bca..a3b5e45 100644
 +		reader = io.LimitReader(reader, s.maxBytes+1)
 +	}
 +	content, err := io.ReadAll(reader)
++	// ReadAll treats EOF as success. Do not parse or publish even a complete
++	// payload if cancellation won while the body was being read.
++	if ctxErr := ctx.Err(); ctxErr != nil {
++		return ctxErr
++	}
  	if err != nil {
  		return err
  	}
@@ -2820,7 +3870,7 @@ index a3d8bca..a3b5e45 100644
  }
  
  func (s *RemoteRuleSet) resolveTransport() (adapter.HTTPTransport, error) {
-@@ -319,8 +482,15 @@ func (s *RemoteRuleSet) resolveTransport() (adapter.HTTPTransport, error) {
+@@ -319,8 +503,15 @@ func (s *RemoteRuleSet) resolveTransport() (adapter.HTTPTransport, error) {
  }
  
  func (s *RemoteRuleSet) Close() error {
@@ -2836,7 +3886,7 @@ index a3d8bca..a3b5e45 100644
  	return nil
  }
  
-@@ -331,3 +501,73 @@ func (s *RemoteRuleSet) Match(metadata *adapter.InboundContext) bool {
+@@ -331,3 +522,73 @@ func (s *RemoteRuleSet) Match(metadata *adapter.InboundContext) bool {
  func (s *RemoteRuleSet) loadContent() *ruleSetContent {
  	return s.content.Load()
  }
@@ -2911,64 +3961,165 @@ index a3d8bca..a3b5e45 100644
 +	})
 +}
 diff --git a/route/rule/rule_set_updater.go b/route/rule/rule_set_updater.go
-index 66148c6..687a5b6 100644
+index 26c87fb..6987cb8 100644
 --- a/route/rule/rule_set_updater.go
 +++ b/route/rule/rule_set_updater.go
-@@ -3,14 +3,21 @@ package rule
+@@ -2,25 +2,31 @@ package rule
+ 
  import (
  	"context"
+-	"maps"
  	"runtime"
+-	"slices"
 +	"sync"
 +	"sync/atomic"
  	"time"
  
+-	"github.com/sagernet/fswatch"
  	"github.com/sagernet/sing-box/adapter"
+-	"github.com/sagernet/sing/common"
+-	E "github.com/sagernet/sing/common/exceptions"
+ 	"github.com/sagernet/sing/common/logger"
 +	"github.com/sagernet/sing/service"
  )
  
  type RuleSetUpdater struct {
- 	ctx      context.Context
-+	mu       sync.Mutex
-+	closed   bool
-+	observer atomic.Pointer[RemoteDownloadPolicy]
- 	cancel   context.CancelFunc
-+	done     chan struct{}
- 	ruleSets []*RemoteRuleSet
++	mu            sync.Mutex
++	closed        bool
++	observer      atomic.Pointer[RemoteDownloadPolicy]
++	done          chan struct{}
+ 	ctx           context.Context
+ 	cancel        context.CancelFunc
+ 	logger        logger.Logger
+ 	ruleSets      []*RemoteRuleSet
+ 	localRuleSets []*LocalRuleSet
+-	watcher       *fswatch.Watcher
++	prepare       sync.Once
++	activate      sync.Once
++	local         *localWatch
++	closeOnce     sync.Once
++	closeErr      error
  }
  
-@@ -25,24 +32,75 @@ func NewRuleSetUpdater(ctx context.Context, ruleSets []adapter.RuleSet) *RuleSet
- 	if len(remoteRuleSets) == 0 {
+ func NewRuleSetUpdater(ctx context.Context, logger logger.Logger, ruleSets []adapter.RuleSet) *RuleSetUpdater {
+@@ -41,61 +47,135 @@ func NewRuleSetUpdater(ctx context.Context, logger logger.Logger, ruleSets []ada
+ 	if len(remoteRuleSets) == 0 && len(localRuleSets) == 0 {
  		return nil
  	}
 -	ctx, cancel := context.WithCancel(ctx)
  	return &RuleSetUpdater{
- 		ctx:      ctx,
--		cancel:   cancel,
- 		ruleSets: remoteRuleSets,
+ 		ctx:           ctx,
+-		cancel:        cancel,
+ 		logger:        logger,
+ 		ruleSets:      remoteRuleSets,
+ 		localRuleSets: localRuleSets,
  	}
  }
  
- func (u *RuleSetUpdater) Start() {
--	go u.loopUpdate()
+-func (u *RuleSetUpdater) Start() {
+-	u.startWatcher()
+-	if len(u.ruleSets) > 0 {
+-		go u.loopUpdate()
+-	}
++// PrepareLocal runs before inbound startup or candidate publication.
++// Candidate DNS references may only be acquired during PublishRouting.
++func (u *RuleSetUpdater) PrepareLocal(candidate bool) {
++	u.prepare.Do(func() {
++		u.mu.Lock()
++		closed := u.closed
++		u.mu.Unlock()
++		if closed || len(u.localRuleSets) == 0 {
++			return
++		}
++		u.local = newLocalWatch(u.logger, u.localRuleSets, candidate)
++	})
+ }
+ 
+-func (u *RuleSetUpdater) startWatcher() {
+-	watchedRuleSets := make(map[string][]*LocalRuleSet)
+-	for _, ruleSet := range u.localRuleSets {
+-		if ruleSet.refs.Load() > 0 {
+-			watchedRuleSets[ruleSet.path] = append(watchedRuleSets[ruleSet.path], ruleSet)
+-		}
++// SetPlatformCheck is configured before workers start, after initial service discovery.
++func (u *RuleSetUpdater) SetPlatformCheck(check func(adapter.RuleSetMetadata) error) {
++	for _, s := range u.localRuleSets {
++		s.checkPlatform = check
+ 	}
+-	u.localRuleSets = nil
+-	if len(watchedRuleSets) == 0 {
+-		return
++	for _, s := range u.ruleSets {
++		s.checkPlatform = check
+ 	}
+-	watcher, err := fswatch.NewWatcher(fswatch.Options{
+-		Path: slices.Collect(maps.Keys(watchedRuleSets)),
+-		Callback: func(path string) {
+-			for _, ruleSet := range watchedRuleSets[path] {
+-				ruleSet.updateOnce()
+-			}
+-		},
+-		Logger: u.logger,
++}
++func (u *RuleSetUpdater) Start() {
++	u.PrepareLocal(false)
++	u.activate.Do(func() {
++		if u.local != nil && !u.local.activate() {
++			_ = u.local.close()
++			u.local = nil
++			u.localRuleSets = nil
++		}
+ 	})
+-	if err != nil {
+-		u.logger.Error(E.Cause(err, "create rule-set file watcher"))
 +	u.mu.Lock()
 +	defer u.mu.Unlock()
 +	if u.closed || u.cancel != nil {
-+		return
-+	}
+ 		return
+ 	}
+-	err = watcher.Start()
+-	if err != nil {
+-		u.logger.Error(E.Cause(err, "watch rule-set files"))
++
++	if len(u.ruleSets) == 0 {
+ 		return
+ 	}
+-	u.watcher = watcher
 +	ctx, cancel := context.WithCancel(u.ctx)
 +	u.cancel = cancel
++	previous := u.done
 +	done := make(chan struct{})
 +	u.done = done
-+	go func() { defer close(done); u.loopUpdate(ctx) }()
++	go func() {
++		defer close(done)
++		// A concurrent Pause may still be draining the previous publisher.
++		if previous != nil {
++			<-previous
++		}
++		if ctx.Err() == nil {
++			u.loopUpdate(ctx)
++		}
++	}()
  }
  
  func (u *RuleSetUpdater) Close() error {
 -	u.cancel()
-+	u.mu.Lock()
-+	defer u.mu.Unlock()
-+	u.closed = true
-+	u.pauseLocked()
- 	return nil
+-	return common.Close(common.PtrOrNil(u.watcher))
++	u.closeOnce.Do(func() {
++		u.mu.Lock()
++		u.closed = true
++		done := u.stopRemoteLocked()
++		u.mu.Unlock()
++		u.prepare.Do(func() {})
++		u.activate.Do(func() {})
++		if u.local != nil {
++			u.closeErr = u.local.close()
++		}
++		if done != nil {
++			<-done
++		}
++	})
++	return u.closeErr
  }
  
 -func (u *RuleSetUpdater) loopUpdate() {
@@ -2995,15 +4146,18 @@ index 66148c6..687a5b6 100644
 +// resumes it after rejection; Close permanently retires it on a successful swap.
 +func (u *RuleSetUpdater) Pause() {
 +	u.mu.Lock()
-+	defer u.mu.Unlock()
-+	u.pauseLocked()
++	done := u.stopRemoteLocked()
++	u.mu.Unlock()
++	if done != nil {
++		<-done
++	}
 +}
-+func (u *RuleSetUpdater) pauseLocked() {
++func (u *RuleSetUpdater) stopRemoteLocked() <-chan struct{} {
 +	if u.cancel != nil {
 +		u.cancel()
-+		<-u.done
 +		u.cancel = nil
 +	}
++	return u.done
 +}
 +
 +func (u *RuleSetUpdater) loopUpdate(ctx context.Context) {
@@ -3017,7 +4171,7 @@ index 66148c6..687a5b6 100644
  	nextUpdates := make([]time.Time, len(u.ruleSets))
  	for i, ruleSet := range u.ruleSets {
  		nextUpdates[i] = ruleSet.lastUpdated.Add(ruleSet.updateInterval)
-@@ -51,7 +109,7 @@ func (u *RuleSetUpdater) loopUpdate() {
+@@ -104,7 +184,7 @@ func (u *RuleSetUpdater) loopUpdate() {
  	defer timer.Stop()
  	for {
  		select {
@@ -3026,7 +4180,7 @@ index 66148c6..687a5b6 100644
  			return
  		case <-timer.C:
  		}
-@@ -61,7 +119,7 @@ func (u *RuleSetUpdater) loopUpdate() {
+@@ -114,7 +194,7 @@ func (u *RuleSetUpdater) loopUpdate() {
  			if now.Before(nextUpdates[i]) {
  				continue
  			}

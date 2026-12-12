@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -12,18 +13,12 @@ func ValidateCustomRouteRules(rules []CustomRouteRule, kernelType string, availa
 	}
 
 	kernelType = strings.ToLower(strings.TrimSpace(kernelType))
-	matcherSupport := map[string]struct{}{}
-	actionSupport := map[string]struct{}{}
+	var support KernelRouteSupport
 	if kernelType != "" {
-		support, ok := RouteSupportMatrix()[kernelType]
+		var ok bool
+		support, ok = RouteSupportMatrix()[kernelType]
 		if !ok {
 			return fmt.Errorf("unsupported kernel type %q", kernelType)
-		}
-		for _, matcher := range support.Matchers {
-			matcherSupport[strings.ToLower(matcher)] = struct{}{}
-		}
-		for _, action := range support.Actions {
-			actionSupport[strings.ToLower(action)] = struct{}{}
 		}
 	}
 
@@ -41,10 +36,7 @@ func ValidateCustomRouteRules(rules []CustomRouteRule, kernelType string, availa
 				}
 			}
 		}
-		if !hasRouteMatch(rule.Match) {
-			return fmt.Errorf("custom_route_rules[%d].match is required", i)
-		}
-		if err := ensureRouteMatcherSupported(i, kernelType, matcherSupport, rule.Match); err != nil {
+		if err := validateRouteMatch(i, kernelType, support.Matchers, rule.Match); err != nil {
 			return err
 		}
 		if err := validatePortSpecs(rule.Match.Ports, fmt.Sprintf("custom_route_rules[%d].match.ports", i)); err != nil {
@@ -61,10 +53,8 @@ func ValidateCustomRouteRules(rules []CustomRouteRule, kernelType string, availa
 		if actionType == "" {
 			return fmt.Errorf("custom_route_rules[%d].action.type is required", i)
 		}
-		if kernelType != "" {
-			if _, ok := actionSupport[actionType]; !ok {
-				return fmt.Errorf("custom_route_rules[%d].action.type %q is not supported by kernel %q", i, rule.Action.Type, kernelType)
-			}
+		if kernelType != "" && !slices.Contains(support.Actions, actionType) {
+			return fmt.Errorf("custom_route_rules[%d].action.type %q is not supported by kernel %q", i, rule.Action.Type, kernelType)
 		}
 		target := strings.TrimSpace(rule.Action.Target)
 		switch actionType {
@@ -89,45 +79,30 @@ func ValidateCustomRouteRules(rules []CustomRouteRule, kernelType string, availa
 	return nil
 }
 
-func hasRouteMatch(match RouteMatch) bool {
-	for _, values := range [][]string{
-		match.Domains,
-		match.DomainSuffixes,
-		match.IPCIDRs,
-		match.Ports,
-		match.Networks,
-		match.SourceCIDRs,
-		match.SourcePorts,
+func validateRouteMatch(index int, kernelType string, supported []string, match RouteMatch) error {
+	found := false
+	for _, field := range []struct {
+		name   string
+		values []string
+	}{
+		{"domains", match.Domains},
+		{"domain_suffixes", match.DomainSuffixes},
+		{"ip_cidrs", match.IPCIDRs},
+		{"ports", match.Ports},
+		{"networks", match.Networks},
+		{"source_cidrs", match.SourceCIDRs},
+		{"source_ports", match.SourcePorts},
 	} {
-		for _, value := range values {
-			if strings.TrimSpace(value) != "" {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func ensureRouteMatcherSupported(index int, kernelType string, matcherSupport map[string]struct{}, match RouteMatch) error {
-	if kernelType == "" {
-		return nil
-	}
-	checks := map[string][]string{
-		"domains":         match.Domains,
-		"domain_suffixes": match.DomainSuffixes,
-		"ip_cidrs":        match.IPCIDRs,
-		"ports":           match.Ports,
-		"networks":        match.Networks,
-		"source_cidrs":    match.SourceCIDRs,
-		"source_ports":    match.SourcePorts,
-	}
-	for matcher, values := range checks {
-		if !hasAnyNonBlank(values) {
+		if !hasAnyNonBlank(field.values) {
 			continue
 		}
-		if _, ok := matcherSupport[matcher]; !ok {
-			return fmt.Errorf("custom_route_rules[%d].match.%s is not supported by kernel %q", index, matcher, kernelType)
+		found = true
+		if kernelType != "" && !slices.Contains(supported, field.name) {
+			return fmt.Errorf("custom_route_rules[%d].match.%s is not supported by kernel %q", index, field.name, kernelType)
 		}
+	}
+	if !found {
+		return fmt.Errorf("custom_route_rules[%d].match is required", index)
 	}
 	return nil
 }

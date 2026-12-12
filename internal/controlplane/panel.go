@@ -35,12 +35,11 @@ func NewPanelControlPlane(panelCfg config.PanelConfig, wsCfg config.WSConfig, kc
 	}
 }
 
-func (p *PanelControlPlane) SupportsPolling() bool       { return true }
-func (p *PanelControlPlane) SupportsDiscovery() bool     { return true }
-func (p *PanelControlPlane) SupportsReporting() bool     { return true }
-func (p *PanelControlPlane) SupportsDeviceReports() bool { return true }
-func (p *PanelControlPlane) ResetConfigETag()            { p.client.ResetConfigETag() }
-func (p *PanelControlPlane) ResetUserETag()              { p.client.ResetUserETag() }
+func (p *PanelControlPlane) SupportsPolling() bool   { return true }
+func (p *PanelControlPlane) SupportsDiscovery() bool { return true }
+func (p *PanelControlPlane) SupportsReporting() bool { return true }
+func (p *PanelControlPlane) ResetConfigETag()        { p.client.ResetConfigETag() }
+func (p *PanelControlPlane) ResetUserETag()          { p.client.ResetUserETag() }
 
 func (p *PanelControlPlane) Initial(ctx context.Context, metricsFn func() map[string]interface{}, events chan<- Event, statuses *StatusMailbox) (Bootstrap, error) {
 	hs, err := p.client.HandshakeContext(ctx)

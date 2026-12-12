@@ -10,7 +10,15 @@ import (
 // session. A transport may have installed candidate credentials before the
 // control plane has confirmed the whole update.
 type UserPolicy struct {
-	users atomic.Pointer[map[int]model.UserSpec]
+	// OnDeviceLimitRejected is optional and must be set before sharing the policy.
+	OnDeviceLimitRejected func()
+	users                 atomic.Pointer[map[int]model.UserSpec]
+}
+
+func (p *UserPolicy) NoteDeviceLimitRejection() {
+	if p != nil && p.OnDeviceLimitRejected != nil {
+		p.OnDeviceLimitRejected()
+	}
 }
 
 func (p *UserPolicy) Publish(users []model.UserSpec) {

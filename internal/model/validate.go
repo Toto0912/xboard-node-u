@@ -8,6 +8,10 @@ import (
 )
 
 func ValidateNodeSpec(n *NodeSpec, kcfg config.KernelConfig) error {
+	return validateNodeSpec(n, kcfg, nil)
+}
+
+func validateNodeSpec(n *NodeSpec, kcfg config.KernelConfig, custom map[string]any) error {
 	if n == nil {
 		return nil
 	}
@@ -35,7 +39,7 @@ func ValidateNodeSpec(n *NodeSpec, kcfg config.KernelConfig) error {
 			return fmt.Errorf("HY2 obfs requires a password")
 		}
 	}
-	additionalOutboundSources, err := collectAdditionalOutboundTagSources(kcfg.CustomConfig, kcfg.CustomOutbound)
+	additionalOutboundSources, err := collectAdditionalOutboundTagSources(kcfg.CustomConfig, kcfg.CustomOutbound, custom)
 	if err != nil {
 		return fmt.Errorf("collect additional outbound tags: %w", err)
 	}

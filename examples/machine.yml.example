@@ -6,7 +6,7 @@ machine:
   token_env: XBOARD_NODE_MACHINE_TOKEN
 kernel:
   type: xray # Change to singbox for a sing-box machine.
-  config_dir: ./data/machine
+  config_dir: /etc/xboard-node/data/machine
 log:
   level: info
 health_port: 0

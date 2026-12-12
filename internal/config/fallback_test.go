@@ -69,6 +69,7 @@ instances:
     panel: {url: "https://panel.example.com"}
     machine: {machine_id: 1, token: "test"}
   - id: local-fallback
+    cert: {cert_mode: self}
     kernel: {type: xray}
     standalone:
       enabled: true

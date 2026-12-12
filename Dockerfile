@@ -4,6 +4,7 @@ FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
 RUN apk add --no-cache git
 
 WORKDIR /build
+ENV GOWORK=off GOFLAGS=-mod=readonly
 
 ARG VERSION=dev
 ARG COMMIT=unknown
@@ -14,18 +15,19 @@ COPY patches/ patches/
 RUN go run ./scripts/prepare-singbox.go
 RUN go run ./scripts/prepare-xray
 RUN go run ./scripts/prepare-transports
-RUN go mod download
 
 COPY . .
 
 ARG TARGETOS=linux
 ARG TARGETARCH
+ARG NODE_TAGS="with_quic with_utls with_wireguard with_clash_api"
+RUN --mount=type=cache,target=/go/pkg/mod go run ./scripts/verify-prepared -packages "$NODE_TAGS" -os "$TARGETOS" -arch "$TARGETARCH"
 
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags "-s -w \
+RUN --mount=type=cache,target=/go/pkg/mod CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags "-s -w \
     -X main.version=${VERSION} \
     -X main.commit=${COMMIT} \
     -X main.buildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    -tags "with_quic with_utls with_wireguard with_clash_api" \
+    -tags "$NODE_TAGS" \
     -o xboard-node ./cmd/xboard-node
 
 # Runtime stage — sing-box & xray-core are embedded as Go libraries

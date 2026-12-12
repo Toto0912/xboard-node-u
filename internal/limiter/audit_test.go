@@ -20,11 +20,11 @@ func TestEstablishedBucketReleasesAndReapplies(t *testing.T) {
 		t.Fatal("not lowered")
 	}
 	set(0)
-	if b.Limit() != rate.Inf || st.GetLimiter("u") != nil {
+	if b.Limit() != rate.Inf || st.GetLimiter("u") != nil || st.HasLimits() || st.LimitedUserCount() != 0 {
 		t.Fatal("still throttled")
 	}
 	set(2)
-	if st.GetLimiter("u") != b || b.Limit() != 250000 {
+	if st.GetLimiter("u") != b || b.Limit() != 250000 || !st.HasLimits() || st.LimitedUserCount() != 1 {
 		t.Fatal("old bucket stale")
 	}
 	l.UpdateUsers(nil)

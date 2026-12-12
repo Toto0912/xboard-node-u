@@ -460,7 +460,7 @@ try:
 
     # Standalone bare-core installation via --mode standalone: writes SS example, stays stopped/disabled.
     standalone_out = run('sh', SCRIPT, '--mode', 'standalone', *OFFLINE)
-    assert CONFIG.read_text() == Path('/src/examples/standalone.yml.example').read_text()
+    assert CONFIG.read_text() == Path('/src/examples/standalone-ss-single.yml.example').read_text()
     assert not node_pids() and not Path('/etc/runlevels/default/xboard-node').exists()
     assert 'https://github.com/Toto0912/xboard-node-u/blob/main/docs/STANDALONE.md' in standalone_out.stdout
     assert 'xbctl enable && xbctl start' in standalone_out.stdout

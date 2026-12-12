@@ -2,19 +2,21 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -175,19 +177,16 @@ func runStatus() error {
 	fmt.Printf("  version:  %s\n", ver)
 
 	// Service status
-	svc := serviceState()
-	fmt.Printf("  service:  %s\n", svc)
-
-	// Health
-	health := instanceAwareHealth()
-	fmt.Printf("  health:   %s\n", health)
-	fmt.Println()
-
-	// Instance list
-	rows, err := collectInstanceRows()
+	d, err := installedDeployment()
+	fmt.Printf("  service:  %s\n", d.state)
 	if err != nil {
-		fmt.Printf("  (no instances found: %v)\n", err)
-		return nil
+		return err
+	}
+	d.reportHealthError()
+	fmt.Printf("  health:   %s\n\n", d.health)
+	rows, err := instanceRows(d.root, d.state, d.health)
+	if err != nil {
+		return err
 	}
 	return printRows(rows, "text")
 }
@@ -248,12 +247,12 @@ func runService(args []string) error {
 }
 
 func runHealth() error {
-	h := instanceAwareHealth()
-	fmt.Println(h)
-	if h == "down" {
-		return errors.New("health check failed")
+	d, err := installedDeployment()
+	fmt.Println(d.health)
+	if err != nil {
+		return err
 	}
-	return nil
+	return d.healthErr
 }
 
 func runBind(args []string) error {
@@ -263,36 +262,47 @@ func runBind(args []string) error {
 	if err := ensureRoot("bind"); err != nil {
 		return err
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	manager, err := detectServiceManager()
+	if err != nil {
+		return err
+	}
+	unlock, err := lockBindingDeployment(manager)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	sub := args[0]
 	rest := args[1:]
 	switch sub {
 	case "add-node":
-		return runBindAdd("node", rest)
+		return runBindAdd(ctx, manager, "node", rest)
 	case "add-machine":
-		return runBindAdd("machine", rest)
+		return runBindAdd(ctx, manager, "machine", rest)
 	case "remove-node":
 		panel, nodeID, err := parseRemoveNodeArgs(rest)
 		if err != nil {
 			return err
 		}
-		return removeBinding(panel, nodeID, 0, "")
+		return removeBinding(ctx, manager, panel, nodeID, 0, "")
 	case "remove-machine":
 		panel, machineID, err := parseRemoveMachineArgs(rest)
 		if err != nil {
 			return err
 		}
-		return removeBinding(panel, 0, machineID, "")
+		return removeBinding(ctx, manager, panel, 0, machineID, "")
 	case "remove":
 		if len(rest) == 0 {
 			return errors.New("usage: xbctl bind remove <instance-id>")
 		}
-		return removeBinding("", 0, 0, rest[0])
+		return removeBinding(ctx, manager, "", 0, 0, rest[0])
 	default:
 		return fmt.Errorf("unknown bind command: %s", sub)
 	}
 }
 
-func runBindAdd(mode string, args []string) error {
+func runBindAdd(ctx context.Context, manager serviceManager, mode string, args []string) error {
 	// Build configInit args from bind args
 	initArgs := []string{
 		"--mode", mode,
@@ -303,16 +313,28 @@ func runBindAdd(mode string, args []string) error {
 		"--meta", defaultMetaPath,
 		"--install-root", defaultInstallRoot,
 	}
-	// Pass through remaining args (--panel-url, --token, --node-id, --machine-id, --kernel, etc.)
+	// Live transactions always target the installed deployment.
+	for i := 0; i < len(args); i += 2 {
+		switch args[i] {
+		case "--panel-url", "--token", "--node-id", "--machine-id", "--node-type",
+			"--kernel", "--health-port", "--gomemlimit", "--gogc", "--version":
+		default:
+			return errors.New("unsupported binding option")
+		}
+	}
+	// Explicit arguments follow the installed default and take precedence.
+	meta, err := loadInstallMeta(defaultMetaPath)
+	if err == nil {
+		initArgs = append(initArgs, "--version", meta.Version)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	initArgs = append(initArgs, args...)
 
-	if err := runConfigInit(initArgs); err != nil {
+	if err := configInitWithCommit(initArgs, func(files []bindingFile) error {
+		return applyLiveBinding(ctx, manager, files)
+	}); err != nil {
 		return fmt.Errorf("bind failed: %w", err)
-	}
-	// Restart service to pick up new config
-	fmt.Println("Restarting service...")
-	if err := controlService("restart"); err != nil {
-		return fmt.Errorf("service restart failed: %w", err)
 	}
 	fmt.Println("Binding added successfully")
 	return nil
@@ -343,13 +365,9 @@ func runUpgrade(args []string) error {
 	var healthPort int
 	var previousState string
 	prepare := func() error {
-		out, err := exec.Command("systemctl", "show", "--property=WorkingDirectory", "--value", serviceName).Output()
+		serviceDirectory, err := systemdWorkingDirectory()
 		if err != nil {
-			return fmt.Errorf("read service working directory: %w", err)
-		}
-		serviceDirectory := strings.TrimSpace(string(out))
-		if serviceDirectory == "" {
-			serviceDirectory = "/"
+			return err
 		}
 		port, err := deploymentPort(defaultConfigPath, defaultCredentialsPath, serviceDirectory, defaultConfigPath)
 		if err != nil {
@@ -454,6 +472,11 @@ func runUninstall(args []string) error {
 		return runAlpineInstaller("uninstall", args)
 	}
 
+	unlock, err := lockBindingDeployment(manager)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	var warnings []string
 
 	// Stop and disable service
@@ -530,16 +553,6 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
-func binaryVersion(output string) string {
-	for _, line := range strings.Split(output, "\n") {
-		f := strings.Fields(line)
-		if len(f) >= 2 && f[0] == "xboard-node" {
-			return f[1]
-		}
-	}
-	return "unknown"
-}
-
 func copyFile(src, dst string) error {
 
 	in, err := os.Open(src)
@@ -586,96 +599,115 @@ func parseOutput(args []string) string {
 }
 
 func parseRemoveNodeArgs(args []string) (string, int, error) {
-	var panel string
-	var nodeID int
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--panel", "-a", "--api":
-			if i+1 >= len(args) {
-				return "", 0, errors.New("missing value for --panel")
-			}
-			panel = args[i+1]
-			i++
-		case "--node-id", "-n":
-			if i+1 >= len(args) {
-				return "", 0, errors.New("missing value for --node-id")
-			}
-			var err error
-			nodeID, err = parsePositiveInt(args[i+1], "node-id")
-			if err != nil {
-				return "", 0, err
-			}
-			i++
-		default:
-			return "", 0, fmt.Errorf("unknown remove-node arg: %s", args[i])
-		}
-	}
-	if strings.TrimSpace(panel) == "" || nodeID <= 0 {
-		return "", 0, errors.New("usage: xbctl bind remove-node --panel URL --node-id ID")
-	}
-	return strings.TrimSpace(panel), nodeID, nil
+	return parseRemoveArgs(args, "node")
 }
 
 func parseRemoveMachineArgs(args []string) (string, int, error) {
+	return parseRemoveArgs(args, "machine")
+}
+
+func parseRemoveArgs(args []string, target string) (string, int, error) {
+	idField := target + "-id"
 	var panel string
-	var machineID int
+	var id int
 	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--panel", "-a", "--api":
+		arg := args[i]
+		switch {
+		case arg == "--panel" || arg == "-a" || arg == "--api":
 			if i+1 >= len(args) {
 				return "", 0, errors.New("missing value for --panel")
 			}
-			panel = args[i+1]
 			i++
-		case "--machine-id":
+			panel = strings.TrimSpace(args[i])
+		case arg == "--"+idField || (target == "node" && arg == "-n"):
 			if i+1 >= len(args) {
-				return "", 0, errors.New("missing value for --machine-id")
+				return "", 0, fmt.Errorf("missing value for --%s", idField)
 			}
+			i++
 			var err error
-			machineID, err = parsePositiveInt(args[i+1], "machine-id")
+			id, err = parsePositiveInt(args[i], idField)
 			if err != nil {
 				return "", 0, err
 			}
-			i++
 		default:
-			return "", 0, fmt.Errorf("unknown remove-machine arg: %s", args[i])
+			return "", 0, fmt.Errorf("unknown remove-%s arg: %s", target, arg)
 		}
 	}
-	if strings.TrimSpace(panel) == "" || machineID <= 0 {
-		return "", 0, errors.New("usage: xbctl bind remove-machine --panel URL --machine-id ID")
+	if panel == "" || id <= 0 {
+		return "", 0, fmt.Errorf("usage: xbctl bind remove-%s --panel URL --%s ID", target, idField)
 	}
-	return strings.TrimSpace(panel), machineID, nil
+	return panel, id, nil
 }
 
 func parsePositiveInt(raw string, field string) (int, error) {
-	var value int
-	_, err := fmt.Sscanf(raw, "%d", &value)
+	value, err := strconv.Atoi(raw)
 	if err != nil || value <= 0 {
 		return 0, fmt.Errorf("invalid %s: %s", field, raw)
 	}
 	return value, nil
 }
 
-func removeBinding(panelURL string, nodeID int, machineID int, instanceID string) error {
+func removeBinding(ctx context.Context, manager serviceManager, panelURL string, nodeID int, machineID int, instanceID string) error {
 	root, err := loadWritableRootConfig(defaultConfigPath)
 	if err != nil {
 		return err
 	}
+	removed, err := removeMatchingBinding(root, panelURL, nodeID, machineID, instanceID)
+	if err != nil {
+		return err
+	}
+	if err := saveBindingRemoval(defaultConfigPath, defaultCredentialsPath, defaultMetaPath, root, removed, func(files []bindingFile) error {
+		return applyLiveBinding(ctx, manager, files)
+	}); err != nil {
+		return err
+	}
+	if len(root.Instances) == 0 {
+		fmt.Println("All bindings removed. Service stopped.")
+		return nil
+	}
+	fmt.Printf("removed %d binding(s)\n", len(removed))
+	return nil
+}
+
+func removeMatchingBinding(root *config.RootConfig, panelURL string, nodeID, machineID int, instanceID string) ([]config.Config, error) {
 	instances := normalizeRootInstances(root)
 	if len(instances) == 0 {
-		return errors.New("no instances configured")
+		return nil, errors.New("no instances configured")
 	}
 
 	kept := make([]config.Config, 0, len(instances))
 	removed := make([]config.Config, 0, 1)
+bindings:
 	for _, inst := range instances {
 		var matched bool
 		if instanceID != "" {
 			// Match by instance ID
-			id, _ := inst.AutoInstanceID()
-			matched = id == instanceID || inst.InstanceID == instanceID
+			id, err := inst.EffectiveInstanceID()
+			if err != nil {
+				return nil, err
+			}
+			matched = id == instanceID
 		} else {
-			matched = strings.TrimSpace(inst.Panel.URL) == strings.TrimSpace(panelURL)
+			matched = config.PanelIdentity(inst.Panel.URL) == config.PanelIdentity(panelURL)
+			if matched && nodeID > 0 && len(inst.Nodes) > 0 {
+				for i, entry := range inst.Nodes {
+					if entry.NodeID != nodeID {
+						continue
+					}
+					removed = append(removed, inst)
+					if len(inst.Nodes) > 1 {
+						id, err := inst.EffectiveInstanceID()
+						if err != nil {
+							return nil, err
+						}
+						inst.InstanceID = id
+						inst.Nodes = append(append([]config.NodeEntry(nil), inst.Nodes[:i]...), inst.Nodes[i+1:]...)
+						kept = append(kept, inst)
+					}
+					continue bindings
+				}
+				matched = false
+			}
 			if nodeID > 0 {
 				matched = matched && !inst.IsMachineMode() && inst.Panel.NodeID == nodeID
 			}
@@ -691,30 +723,23 @@ func removeBinding(panelURL string, nodeID int, machineID int, instanceID string
 	}
 	if len(removed) == 0 {
 		if instanceID != "" {
-			return fmt.Errorf("binding not found: id=%s", instanceID)
+			return nil, fmt.Errorf("binding not found: id=%s", instanceID)
 		}
 		if nodeID > 0 {
-			return fmt.Errorf("binding not found: panel=%s node_id=%d", panelURL, nodeID)
+			return nil, fmt.Errorf("binding not found: panel=%s node_id=%d", panelURL, nodeID)
 		}
-		return fmt.Errorf("binding not found: panel=%s machine_id=%d", panelURL, machineID)
+		return nil, fmt.Errorf("binding not found: panel=%s machine_id=%d", panelURL, machineID)
 	}
 
+	if len(removed) > 1 {
+		return nil, fmt.Errorf("binding selector matches %d instances", len(removed))
+	}
+	oldPort := root.ProcessHealthPort()
 	root.Instances = kept
-	if err := saveBindingRemoval(defaultConfigPath, defaultCredentialsPath, defaultMetaPath, root, removed); err != nil {
-		return err
+	if len(kept) > 0 && oldPort != root.ProcessHealthPort() {
+		root.HealthPort, root.HasTopHealthPort = oldPort, true
 	}
-	if len(kept) == 0 {
-		if err := controlService("stop"); err != nil {
-			return err
-		}
-		fmt.Println("All bindings removed. Service stopped.")
-		return nil
-	}
-	if err := controlService("restart"); err != nil {
-		return err
-	}
-	fmt.Printf("removed %d binding(s)\n", len(removed))
-	return nil
+	return removed, nil
 }
 
 func loadWritableRootConfig(path string) (*config.RootConfig, error) {
@@ -758,54 +783,36 @@ func instanceMode(inst config.Config) string {
 }
 
 func collectInstanceRows() ([]instanceRow, error) {
-	rows, err := collectRowsFromMeta()
-	if err == nil && len(rows) > 0 {
-		return rows, nil
-	}
-	return collectRowsFromConfig()
-}
-
-func collectRowsFromMeta() ([]instanceRow, error) {
-	meta, err := loadInstallMeta(defaultMetaPath)
+	d, err := installedDeployment()
 	if err != nil {
 		return nil, err
 	}
-	serviceStatus := serviceState()
-	healthStatus := healthStatus()
-	rows := make([]instanceRow, 0, len(meta.Instances))
-	for _, inst := range meta.Instances {
-		rows = append(rows, instanceRow{
-			ID:      inst.ID,
-			Mode:    inst.Mode,
-			Panel:   formatPanel(inst.Mode, inst.PanelURL),
-			Target:  formatTargetForMode(inst.Mode, inst.NodeID, inst.MachineID),
-			Service: serviceStatus,
-			Health:  healthStatus,
-		})
-	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
-	return rows, nil
+	d.reportHealthError()
+	return instanceRows(d.root, d.state, d.health)
 }
 
-func collectRowsFromConfig() ([]instanceRow, error) {
-	root, err := config.LoadRoot(defaultConfigPath)
-	if err != nil {
-		return nil, err
-	}
+func instanceRows(root *config.RootConfig, serviceStatus, healthStatus string) ([]instanceRow, error) {
 	instances, err := root.NormalizeInstances()
 	if err != nil {
 		return nil, err
 	}
-	serviceStatus := serviceState()
-	healthStatus := healthStatus()
+
 	rows := make([]instanceRow, 0, len(instances))
 	for _, inst := range instances {
 		mode := instanceMode(*inst)
+		target := formatTargetForMode(mode, intPtr(inst.Panel.NodeID), machineIDPtr(inst))
+		if len(inst.Nodes) > 0 {
+			var ids []string
+			for _, node := range inst.Nodes {
+				ids = append(ids, strconv.Itoa(node.NodeID))
+			}
+			target = "nodes " + strings.Join(ids, ",")
+		}
 		rows = append(rows, instanceRow{
 			ID:      inst.InstanceID,
 			Mode:    mode,
 			Panel:   formatPanel(mode, inst.Panel.URL),
-			Target:  formatTargetForMode(mode, intPtr(inst.Panel.NodeID), machineIDPtr(inst)),
+			Target:  target,
 			Service: serviceStatus,
 			Health:  healthStatus,
 		})
@@ -831,29 +838,67 @@ func printRows(rows []instanceRow, output string) error {
 	return err
 }
 
-func healthStatus() string {
-	return instanceAwareHealth()
+type deploymentStatus struct {
+	root      *config.RootConfig
+	state     string
+	health    string
+	healthErr error
 }
 
-func instanceAwareHealth() string {
-	port, err := deploymentPort(defaultConfigPath, defaultCredentialsPath, filepath.Dir(defaultConfigPath), defaultConfigPath)
+func (d deploymentStatus) reportHealthError() {
+	if d.health == "unknown" && d.healthErr != nil {
+		fmt.Fprintln(os.Stderr, d.healthErr)
+	}
+}
+
+func installedDeployment() (deploymentStatus, error) {
+	d := deploymentStatus{state: serviceState(), health: "unknown"}
+	root, err := readDeployment(defaultConfigPath, defaultCredentialsPath, defaultConfigPath)
 	if err != nil {
-		return "unknown"
+		return d, fmt.Errorf("read deployed configuration: %w", err)
 	}
-	if port <= 0 {
-		return "disabled"
+	d.root = root
+	port := configuredDeploymentPort(root)
+	if port < 0 {
+		d.health = "disabled"
+		return d, nil
 	}
-	url := fmt.Sprintf("http://127.0.0.1:%d/healthz", port)
-	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get(url)
-	if err != nil {
-		return "down"
+	dir := defaultInstallRoot
+	var pid int32
+	if manager, err := detectServiceManager(); err == nil {
+		dir, pid, err = bindingServiceLocation(manager, d.state)
+		if err != nil {
+			return d, fmt.Errorf("read service working directory: %w", err)
+		}
+		if manager == openRC && d.state != "active" {
+			dir, err = nextBindingDirectory(manager, "", 0)
+			if err != nil {
+				return d, err
+			}
+		}
 	}
-	resp.Body.Close()
-	if resp.StatusCode == 200 {
-		return "ok"
+	if err := validateDeploymentLayout(root, dir); err != nil {
+		return d, fmt.Errorf("read deployed configuration: %w", err)
 	}
-	return "down"
+	switch {
+	case port == 0:
+		d.health = "disabled"
+	case d.state == "inactive" || d.state == "failed":
+		d.health = "down"
+		d.healthErr = fmt.Errorf("node service is %s", d.state)
+	case d.state != "active" || pid == 0:
+		d.healthErr = fmt.Errorf("cannot identify managed node (service %s)", d.state)
+	default:
+		if err := verifyNodeHealth(context.Background(), pid, port); err != nil {
+			d.healthErr = fmt.Errorf("cannot confirm healthy node on configured port %d: %w", port, err)
+			if errors.Is(err, errNodeUnhealthy) {
+				d.health = "down"
+			}
+		} else {
+			d.health = "ok"
+		}
+	}
+	return d, nil
 }
 
 func formatPanel(mode, panelURL string) string {
@@ -884,42 +929,7 @@ func intPtr(v int) *int {
 	if v <= 0 {
 		return nil
 	}
-	vv := v
-	return &vv
-}
-
-func latestInstanceID(instances []*config.Config) string {
-	if len(instances) > 0 {
-		id, _ := instances[len(instances)-1].AutoInstanceID()
-		return id
-	}
-	return ""
-}
-
-func regenerateServiceFile() error {
-	unit := fmt.Sprintf(`[Unit]
-Description=Xboard Node Backend
-Documentation=https://github.com/cedar2025/xboard-node
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory=%s
-EnvironmentFile=-%s
-ExecStart=%s -c %s
-ExecStopPost=%s --cleanup-port-hopping
-Restart=always
-RestartSec=5
-LimitNOFILE=1048576
-NoNewPrivileges=true
-StandardOutput=journal
-StandardError=journal
-
-[Install]
-WantedBy=multi-user.target
-`, defaultInstallRoot, defaultCredentialsPath, defaultBinaryPath, defaultConfigPath, defaultBinaryPath)
-	return os.WriteFile(serviceFilePath, []byte(unit), 0o644)
+	return &v
 }
 
 func machineIDPtr(cfg *config.Config) *int {
@@ -957,6 +967,10 @@ func runConfig(args []string) error {
 //	INSTANCE_ID=<generated-id>
 //	ENV_KEY=<credential-env-var-name>
 func runConfigInit(args []string) error {
+	return configInitWithCommit(args, commitBindingFiles)
+}
+
+func configInitWithCommit(args []string, commit func([]bindingFile) error) error {
 	var (
 		configIn       string
 		configOut      string
@@ -969,7 +983,7 @@ func runConfigInit(args []string) error {
 		nodeType       string
 		machineID      int
 		kernelType     string
-		healthPort     int
+		healthPort     *int
 		gomemlimit     string
 		gogc           int
 		installRoot    string
@@ -979,7 +993,7 @@ func runConfigInit(args []string) error {
 
 	for i := 0; i < len(args); i++ {
 		if i+1 >= len(args) {
-			break
+			return fmt.Errorf("missing value for %s", args[i])
 		}
 		switch args[i] {
 		case "--config":
@@ -1029,7 +1043,10 @@ func runConfigInit(args []string) error {
 			if err != nil {
 				return fmt.Errorf("invalid --health-port: %w", err)
 			}
-			healthPort = v
+			if v < 0 || v > 65535 {
+				return fmt.Errorf("invalid --health-port: %d", v)
+			}
+			healthPort = &v
 		case "--gomemlimit":
 			i++
 			gomemlimit = args[i]
@@ -1072,8 +1089,7 @@ func runConfigInit(args []string) error {
 			Type:     kernelType,
 			LogLevel: "warn",
 		},
-		Log:        config.LogConfig{Level: "info", Output: "stdout"},
-		HealthPort: healthPort,
+		Log: config.LogConfig{Level: "info", Output: "stdout"},
 	}
 
 	if mode == "machine" {
@@ -1086,7 +1102,7 @@ func runConfigInit(args []string) error {
 	}
 
 	// Generate deterministic instance ID.
-	instanceID, err := inst.AutoInstanceID()
+	instanceID, err := inst.EffectiveInstanceID()
 	if err != nil {
 		return fmt.Errorf("generate instance ID: %w", err)
 	}
@@ -1134,28 +1150,31 @@ func runConfigInit(args []string) error {
 	if hasExisting {
 		instances = normalizeRootInstances(root)
 		seen := make(map[string]bool)
-		deduped := make([]config.Config, 0, len(instances))
-		for _, existing := range instances {
-			autoID, idErr := existing.AutoInstanceID()
-			if idErr == nil && autoID != "" {
-				existing.InstanceID = autoID
+		for i := range instances {
+			id, err := instances[i].EffectiveInstanceID()
+			if err != nil {
+				return err
 			}
-			id := existing.InstanceID
-			if id != "" && seen[id] {
-				continue
+			if seen[id] {
+				return fmt.Errorf("duplicate existing binding %s", id)
 			}
-			if id != "" {
-				seen[id] = true
-			}
-			deduped = append(deduped, existing)
+			seen[id] = true
+			instances[i].InstanceID = id
 		}
-		instances = deduped
 	}
 
 	// Merge: replace if same ID exists, otherwise append.
 	replaced := false
 	for i, existing := range instances {
 		if existing.InstanceID == instanceID {
+			// A legacy group containing just this child hashes like a flat node.
+			if len(existing.Nodes) > 0 {
+				return fmt.Errorf("node binding already belongs to group %s", existing.InstanceID)
+			}
+			if existing.IsStandalone() {
+				return fmt.Errorf("panel binding id %s is already used by a standalone instance", instanceID)
+			}
+			inst.HealthPort = existing.HealthPort
 			instances[i] = inst
 			replaced = true
 			break
@@ -1165,6 +1184,9 @@ func runConfigInit(args []string) error {
 		instances = append(instances, inst)
 	}
 	root.Instances = instances
+	if healthPort != nil {
+		root.HealthPort, root.HasTopHealthPort = *healthPort, true
+	}
 
 	// Write config.
 	if configOut == "" {
@@ -1184,7 +1206,7 @@ func runConfigInit(args []string) error {
 	if err != nil {
 		return err
 	}
-	files := []bindingFile{{path: configOut, data: contents, mode: 0600}}
+	var files []bindingFile
 	if token != "" && credentialsOut != "" {
 		contents, err := editCredentials(credentialsIn, map[string]string{envKey: token}, nil)
 		if err != nil {
@@ -1199,7 +1221,9 @@ func runConfigInit(args []string) error {
 		}
 		files = append(files, bindingFile{path: metaPath, data: data, mode: 0644})
 	}
-	if err := commitBindingFiles(files); err != nil {
+	// Publish the watched YAML only after its credentials are in place.
+	files = append(files, bindingFile{path: configOut, data: contents, mode: 0600})
+	if err := commit(files); err != nil {
 		return err
 	}
 	// Output for bash capture.
@@ -1227,7 +1251,7 @@ func installMetaBytes(root *config.RootConfig, ver, latestID string) ([]byte, er
 	items := make([]instanceSummary, 0, len(instances))
 	chooseLast := latestID == ""
 	for _, inst := range instances {
-		id, err := inst.AutoInstanceID()
+		id, err := inst.EffectiveInstanceID()
 		if err != nil {
 			return nil, err
 		}
@@ -1240,7 +1264,7 @@ func installMetaBytes(root *config.RootConfig, ver, latestID string) ([]byte, er
 			Mode:       instanceMode(inst),
 			NodeID:     intPtr(inst.Panel.NodeID),
 			MachineID:  machineIDPtr(&inst),
-			HealthPort: inst.HealthPort,
+			HealthPort: root.ProcessHealthPort(),
 		}
 		if item.Mode == "machine" || item.Mode == "standalone" {
 			item.NodeID = nil

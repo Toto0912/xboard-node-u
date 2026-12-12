@@ -95,6 +95,7 @@ func TestStandaloneFallbackRealTLSAndProxy(t *testing.T) {
 			proxyV1, proxyV2 := fallbackProxyBackend(t, 1), fallbackProxyBackend(t, 2)
 			text := fmt.Sprintf(`kernel:
   type: xray
+cert: {cert_mode: self}
 standalone:
   enabled: true
   node:

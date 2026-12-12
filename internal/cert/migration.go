@@ -28,10 +28,7 @@ func writeSelfPEM(dir, domain string, cert, key []byte) error {
 		return err
 	}
 	certName, keyName := selfFileNames(domain)
-	if err := atomicWriteFile(filepath.Join(dir, keyName), key, 0o600); err != nil {
-		return err
-	}
-	return atomicWriteFile(filepath.Join(dir, certName), cert, 0o644)
+	return writePair(filepath.Join(dir, certName), filepath.Join(dir, keyName), cert, key)
 }
 
 var errInvalidSite = errors.New("unusable ACME site")

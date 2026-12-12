@@ -169,22 +169,6 @@ func (s *OptionalFallbackTarget) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// GetProxyProtocol returns true if AcceptProxyProtocol is set either at node level
-// or in networkSettings (for panel compatibility).
-func (nc *NodeConfig) GetProxyProtocol() bool {
-	if nc.AcceptProxyProtocol {
-		return true
-	}
-	if nc.NetworkSettings != nil {
-		if v, ok := nc.NetworkSettings["acceptProxyProtocol"]; ok {
-			if b, ok := v.(bool); ok {
-				return b
-			}
-		}
-	}
-	return false
-}
-
 type MultiplexConfig struct {
 	Enabled        bool          `json:"enabled"`
 	Protocol       string        `json:"protocol"`

@@ -117,7 +117,7 @@ wizard_case(
 )
 
 def standalone_install_checks():
-    example = (INSTALLER.parent / "examples" / "standalone.yml.example").read_text()
+    example = (INSTALLER.parent / "examples" / "standalone-ss-single.yml.example").read_text()
     harness = r'''
 source "$INSTALLER"
 INSTALL_ROOT="$FIXTURE/etc"

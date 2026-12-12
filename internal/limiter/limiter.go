@@ -7,7 +7,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/model"
 )
 
-// Limiter enforces per-user device limits and detects removed users.
+// Limiter stores the current user roster and device limits.
 type Limiter struct {
 	mu    sync.RWMutex
 	users map[int]model.UserSpec
@@ -26,26 +26,12 @@ func New() *Limiter {
 	}
 }
 
-// UpdateUsers refreshes the user limit configuration and returns
-// the IDs of users that were present before but are now removed.
-func (l *Limiter) UpdateUsers(users []model.UserSpec) []int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
+// UpdateUsers replaces the roster and its UUID index together.
+func (l *Limiter) UpdateUsers(users []model.UserSpec) {
 	newUsers := make(map[int]model.UserSpec, len(users))
 	for _, u := range users {
 		newUsers[u.ID] = u
 	}
-
-	// Find removed users
-	var removed []int
-	for id := range l.users {
-		if _, ok := newUsers[id]; !ok {
-			removed = append(removed, id)
-		}
-	}
-
-	l.users = newUsers
 
 	// Rebuild UUID→device-limit index for O(1) lookups.
 	idx := make(map[string]int, len(newUsers))
@@ -54,15 +40,20 @@ func (l *Limiter) UpdateUsers(users []model.UserSpec) []int {
 			idx[u.UUID] = u.DeviceLimit
 		}
 	}
+	l.mu.Lock()
+	l.users = newUsers
 	l.uuidDeviceLimit = idx
+	l.mu.Unlock()
+}
 
-	return removed
+// RecordDeviceLimitRejection counts one admission denied by the device gate.
+func (l *Limiter) RecordDeviceLimitRejection() {
+	l.deviceLimitEvents.Add(1)
 }
 
 // LimiterMetrics holds aggregated limiter statistics.
 type LimiterMetrics struct {
-	// DeviceLimitEvents is the total number of times a user exceeded
-	// the configured device limit (since process start).
+	// DeviceLimitEvents counts device-limit rejections since service creation.
 	DeviceLimitEvents uint64
 }
 

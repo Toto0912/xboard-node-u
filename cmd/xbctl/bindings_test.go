@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
-	"github.com/cedar2025/xboard-node/internal/config"
-	"gopkg.in/yaml.v3"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/cedar2025/xboard-node/internal/config"
+	"gopkg.in/yaml.v3"
 )
 
 func TestBindingEditorsPreserveCustomFieldsAndLastRemoval(t *testing.T) {
@@ -66,7 +69,20 @@ func TestBindingEditorsPreserveCustomFieldsAndLastRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	root.Instances = root.Instances[:1]
-	if err := saveBindingRemoval(cfg, cred, meta, root, []config.Config{b}); err != nil {
+	rejected := errors.New("candidate rejected")
+	checkRemoval := func(files []bindingFile) error {
+		if len(files) != 3 || files[2].path != cfg {
+			t.Fatal("expected credentials and metadata before the watched configuration")
+		}
+		return rejected
+	}
+	if err := saveBindingRemoval(cfg, cred, meta, root, []config.Config{b}, checkRemoval); !errors.Is(err, rejected) {
+		t.Fatalf("preflight failure did not abort removal: %v", err)
+	}
+	if current, err := os.ReadFile(cfg); err != nil || !bytes.Equal(current, data) {
+		t.Fatal("removal published configuration before preflight")
+	}
+	if err := saveBindingRemoval(cfg, cred, meta, root, []config.Config{b}, commitBindingFiles); err != nil {
 		t.Fatal(err)
 	}
 	credData, _ = os.ReadFile(cred)
@@ -85,7 +101,7 @@ func TestBindingEditorsPreserveCustomFieldsAndLastRemoval(t *testing.T) {
 	}
 	removed := normalizeRootInstances(root)
 	root.Instances = []config.Config{}
-	if err := saveBindingRemoval(cfg, cred, meta, root, removed); err != nil {
+	if err := saveBindingRemoval(cfg, cred, meta, root, removed, commitBindingFiles); err != nil {
 		t.Fatal(err)
 	}
 	root, err = loadWritableRootConfig(cfg)
@@ -162,4 +178,22 @@ func TestUpgradeCopyAndVersion(t *testing.T) {
 	if v := binaryVersion("xboard-node v2.4.2 (built 2026)\nsing-box v1\nXray core\n"); v != "v2.4.2" {
 		t.Fatal(v)
 	}
+}
+
+func binaryVersion(output string) string {
+	for _, line := range strings.Split(output, "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 2 && f[0] == "xboard-node" {
+			return f[1]
+		}
+	}
+	return "unknown"
+}
+
+func writeRootConfig(path string, root *config.RootConfig) error {
+	data, err := bindingConfig(path, root, nil)
+	if err != nil {
+		return err
+	}
+	return commitBindingFiles([]bindingFile{{path, data, 0600}})
 }

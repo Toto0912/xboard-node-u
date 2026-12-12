@@ -2,7 +2,7 @@
 # 提前准备匹配域名的证书，并替换示例 UUID。客户端间隔在客户端设置。
 kernel:
   type: singbox # 也支持 xray
-  config_dir: /etc/xboard-node/instances/standalone-hy2-port-hopping
+  config_dir: /etc/xboard-node/data/standalone-hy2-port-hopping
   log_level: warn
 
 cert:

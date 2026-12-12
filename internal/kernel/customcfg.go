@@ -1,13 +1,12 @@
 package kernel
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
 
+	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/nlog"
-	"gopkg.in/yaml.v3"
 )
 
 // LoadCustomConfig reads a custom config file (JSON or YAML) and returns it
@@ -17,40 +16,68 @@ func LoadCustomConfig(path string) (map[string]any, error) {
 		return nil, nil
 	}
 
-	data, err := os.ReadFile(path)
+	result, err := ReadCustomConfig(path)
+	if os.IsNotExist(err) {
+		nlog.Core().Warn("custom config file not found, skipping", "path", path)
+		return nil, nil
+	}
+	return result, err
+}
+
+// ReadCustomConfig requires a readable regular file for a configured path.
+func ReadCustomConfig(path string) (map[string]any, error) {
+	data, err := config.ReadRegularFile(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			nlog.Core().Warn("custom config file not found, skipping", "path", path)
-			return nil, nil
-		}
-		return nil, fmt.Errorf("read custom config %s: %w", path, err)
+		return nil, err
 	}
 
 	if len(data) == 0 {
 		return nil, nil
 	}
 
-	result := make(map[string]any)
-
-	trimmed := strings.TrimSpace(string(data))
-	if strings.HasPrefix(trimmed, "{") {
-		if err := json.Unmarshal(data, &result); err != nil {
-			return nil, fmt.Errorf("parse custom config as JSON: %w", err)
-		}
-	} else {
-		if err := yaml.Unmarshal(data, &result); err != nil {
-			return nil, fmt.Errorf("parse custom config as YAML: %w", err)
-		}
+	result, err := config.DecodeCustomConfig(data)
+	if err != nil {
+		return nil, err
 	}
 
+	for _, path := range []string{"outbounds", "endpoints", "route.rules", "route.rule_set", "routing.rules", "dns.rules"} {
+		var value any = result
+		for _, part := range strings.Split(path, ".") {
+			object, ok := value.(map[string]any)
+			if !ok {
+				value = nil
+				break
+			}
+			value = object[part]
+		}
+		if value == nil {
+			continue
+		}
+		items, ok := value.([]any)
+		if !ok {
+			return nil, fmt.Errorf("%s must be a list", path)
+		}
+		for i, item := range items {
+			if _, ok := item.(map[string]any); !ok {
+				return nil, fmt.Errorf("%s[%d] must be an object", path, i)
+			}
+		}
+	}
 	nlog.Core().Info("loaded custom config", "path", path, "keys", mapKeys(result))
 	return result, nil
+}
+
+// MergeRouteList preserves panel-before-local order without aliasing the input slices.
+func MergeRouteList(panel, local []map[string]any) []map[string]any {
+	rules := make([]map[string]any, 0, len(panel)+len(local))
+	rules = append(rules, panel...)
+	return append(rules, local...)
 }
 
 // MergeAppendList appends items from src list into dst, returning the merged list.
 // Each item is converted to map[string]any for JSON-marshal compatibility.
 func MergeAppendList(dst []map[string]any, srcRaw any) []map[string]any {
-	srcList, ok := toSliceOfMaps(srcRaw)
+	srcList, ok := config.CustomConfigObjects(srcRaw)
 	if !ok {
 		return dst
 	}
@@ -59,46 +86,11 @@ func MergeAppendList(dst []map[string]any, srcRaw any) []map[string]any {
 
 // MergePrependList prepends items from src list before dst items.
 func MergePrependList(dst []map[string]any, srcRaw any) []map[string]any {
-	srcList, ok := toSliceOfMaps(srcRaw)
+	srcList, ok := config.CustomConfigObjects(srcRaw)
 	if !ok {
 		return dst
 	}
 	return append(srcList, dst...)
-}
-
-func toSliceOfMaps(v any) ([]map[string]any, bool) {
-	if v == nil {
-		return nil, false
-	}
-	switch items := v.(type) {
-	case []any:
-		result := make([]map[string]any, 0, len(items))
-		for _, item := range items {
-			if m, ok := toMap(item); ok {
-				result = append(result, m)
-			}
-		}
-		return result, len(result) > 0
-	case []map[string]any:
-		return items, len(items) > 0
-	default:
-		return nil, false
-	}
-}
-
-func toMap(v any) (map[string]any, bool) {
-	switch m := v.(type) {
-	case map[string]any:
-		return m, true
-	case map[any]any:
-		result := make(map[string]any, len(m))
-		for k, val := range m {
-			result[fmt.Sprint(k)] = val
-		}
-		return result, true
-	default:
-		return nil, false
-	}
 }
 
 func mapKeys(m map[string]any) []string {

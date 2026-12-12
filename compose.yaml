@@ -9,6 +9,13 @@ services:
       XBOARD_NODE_TOKEN: ${XBOARD_NODE_TOKEN:-}
       XBOARD_NODE_MACHINE_TOKEN: ${XBOARD_NODE_MACHINE_TOKEN:-}
       XBOARD_NODE_TRAFFIC_DIR: /etc/xboard-node/data/traffic-batches
+    # Give each instance its own kernel.config_dir under /etc/xboard-node/data.
+    # Before recreating an existing container, copy its current certificates and
+    # cache to that volume, preserving ownership and permissions.
+    # Place config.yml in ./config before starting. Mount the directory so
+    # atomic replacements from the host are visible to the config watcher.
+    # Existing single-file mounts need container recreation after an atomic save.
+    command: ["-c", "/etc/xboard-node/config/config.yml"]
     volumes:
-      - ./config.yml:/etc/xboard-node/config.yml:ro
+      - ./config:/etc/xboard-node/config:ro
       - ./data:/etc/xboard-node/data

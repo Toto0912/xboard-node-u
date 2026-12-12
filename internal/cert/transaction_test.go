@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/pem"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -186,5 +188,73 @@ func TestCandidateRenewalFollowsCommitOrRollback(t *testing.T) {
 				t.Fatalf("commit did not publish latest candidate renewal: %v", err)
 			}
 		})
+	}
+}
+
+func TestPersistPairRollsBackOnKeyPublishFailure(t *testing.T) {
+	dir := t.TempDir()
+	c, k := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	a, ak := generateSelfSignedPair(t, "localhost")
+	b, bk := generateSelfSignedPair(t, "localhost")
+	if err := writePair(c, k, a, ak); err != nil {
+		t.Fatal(err)
+	}
+	serveCachedPair := func(trusted []byte) {
+		t.Helper()
+		material, err := tls.LoadX509KeyPair(c, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("cache verified")) }))
+		server.TLS = &tls.Config{Certificates: []tls.Certificate{material}}
+		server.StartTLS()
+		defer server.Close()
+		roots := x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(trusted) {
+			t.Fatal("invalid test CA")
+		}
+		transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "localhost"}}
+		defer transport.CloseIdleConnections()
+		client := http.Client{Transport: transport}
+		resp, err := client.Get(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || string(body) != "cache verified" {
+			t.Fatalf("TLS response: %s %v", body, err)
+		}
+	}
+	bad := filepath.Join(dir, "directory")
+	if err := os.Mkdir(bad, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, paths := range [][2]string{{filepath.Join(dir, "missing", "cert"), k}, {c, filepath.Join(dir, "missing", "key")}, {bad, k}, {c, bad}} {
+		if err := writePair(paths[0], paths[1], b, bk); err == nil {
+			t.Fatal("accepted unwritable destination")
+		}
+		cert, _ := os.ReadFile(c)
+		key, _ := os.ReadFile(k)
+		if !bytes.Equal(cert, a) || !bytes.Equal(key, ak) {
+			t.Fatal("old pair changed on I/O failure")
+		}
+		serveCachedPair(a)
+		if _, err := tls.X509KeyPair(cert, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writePair(c, k, b, bk); err != nil {
+		t.Fatal(err)
+	}
+	cert, _ := os.ReadFile(c)
+	key, _ := os.ReadFile(k)
+	if !bytes.Equal(cert, b) || !bytes.Equal(key, bk) {
+		t.Fatal("new pair was not committed")
+	}
+	serveCachedPair(b)
+	leftovers, err := filepath.Glob(filepath.Join(dir, ".pem-*"))
+	if err != nil || len(leftovers) != 0 {
+		t.Fatalf("staging files %v", leftovers)
 	}
 }

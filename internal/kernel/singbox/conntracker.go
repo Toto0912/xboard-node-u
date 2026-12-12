@@ -44,14 +44,6 @@ func (u *userStats) removeConn(sourceIP string) {
 	u.mu.Unlock()
 }
 
-// distinctIPs returns the number of distinct IPs currently connected.
-func (u *userStats) distinctIPs() int {
-	u.mu.Lock()
-	n := len(u.ips)
-	u.mu.Unlock()
-	return n
-}
-
 // aliveIPList returns the set of alive IPs as a boolean map (for reporting).
 func (u *userStats) aliveIPList() map[string]bool {
 	u.mu.Lock()
@@ -71,18 +63,8 @@ func (u *userStats) aliveIPList() map[string]bool {
 // ConnTracker provides per-user traffic counting, alive IP tracking, device
 // limit gate-keeping, and per-user speed limiting for the sing-box kernel.
 //
-// Architecture: instead of maintaining a per-connection map (O(connections)),
-// it maintains per-user atomic counters and IP refcount sets (O(users)).
-// This means:
-//   - GetUserTraffic is O(users), not O(connections)
-//   - No Snapshot/pending buffer needed
-//   - No per-connection map lock contention
-//   - Bytes are counted directly into per-user atomics via CountFunc callbacks
-//
-// The per-connection wrapper (trackedConn) is still needed for:
-//   - Hooking into sing's ReadCounter/WriteCounter for zero-copy byte counting
-//   - Close callback to decrement IP refcounts
-//   - Per-connection rate limit token accumulation (amortized WaitN)
+// Traffic snapshots use per-user counters and IP refcounts. The separate
+// connection map lets a roster change close just the revoked sessions.
 type ConnTracker struct {
 	usersMu    sync.RWMutex
 	users      map[int]*userStats // userID → stats
@@ -196,57 +178,59 @@ func (t *ConnTracker) RoutedFlow(context.Context, adapter.InboundContext, adapte
 	return nil
 }
 
-// RoutedConnection wraps a TCP conn to count bytes per-user, track IPs,
-// and optionally rate-limit. Gate-keeps device limits at connection time.
+type connectionAdmission struct {
+	uuid     string
+	uid      int
+	us       *userStats
+	sourceIP string
+	connID   string
+	limiter  *rate.Limiter
+}
+
+// admit reserves a device slot. recordConnection rechecks the owner after
+// wrapping the connection. A rejected wrapper must close to release the slot.
+func (t *ConnTracker) admit(metadata *adapter.InboundContext) (connectionAdmission, bool) {
+	a := connectionAdmission{uuid: metadata.User, sourceIP: metadata.Source.Addr.String()}
+	t.usersMu.RLock()
+	if t.loginUUID != nil {
+		a.uuid = t.loginUUID[a.uuid]
+	}
+	a.uid = t.uuidMap[a.uuid]
+	a.us = t.users[a.uid]
+	managed := metadata.User != "" && t.managedTag != "" && metadata.Inbound == t.managedTag
+	t.usersMu.RUnlock()
+	if managed && a.us == nil {
+		return a, false
+	}
+	if !t.registerConn(a.us, a.uid, a.uuid, a.sourceIP, managed) {
+		return a, false
+	}
+	a.connID = t.nextID()
+	if slf := t.speedLimitFunc.Load(); slf != nil {
+		a.limiter = (*slf)(a.uuid)
+	}
+	return a, true
+}
+
+// RoutedConnection tracks a TCP connection and its per-user traffic.
 func (t *ConnTracker) RoutedConnection(
 	ctx context.Context, conn net.Conn,
 	metadata adapter.InboundContext,
 	_ adapter.Rule, _ adapter.Outbound,
 ) net.Conn {
-	uuid := metadata.User
-	sourceIP := metadata.Source.Addr.String()
-
-	t.usersMu.RLock()
-	if t.loginUUID != nil {
-		uuid = t.loginUUID[uuid]
-	}
-	uid := t.uuidMap[uuid]
-	us := t.users[uid]
-	managed := metadata.User != "" && t.managedTag != "" && metadata.Inbound == t.managedTag
-	stale := managed && us == nil
-	t.usersMu.RUnlock()
-	if stale {
+	a, ok := t.admit(&metadata)
+	if !ok {
 		_ = conn.Close()
 		return conn
 	}
-
-	if !t.registerConn(us, uid, uuid, sourceIP, managed) {
-		nlog.Core().Debug("singbox: device limit exceeded", "userID", uid, "ip", sourceIP)
-		conn.Close()
-		return conn
-	}
-
-	connID := t.nextID()
-
-	var lim *rate.Limiter
-	if slf := t.speedLimitFunc.Load(); slf != nil {
-		lim = (*slf)(uuid)
-	}
-
 	tracked := &trackedConn{
-		Conn:     conn,
-		tracker:  t,
-		us:       us,
-		userID:   uid,
-		connID:   connID,
-		sourceIP: sourceIP,
-		limiter:  lim,
-		ctx:      ctx,
+		Conn: conn, tracker: t, ctx: ctx,
+		us: a.us, connID: a.connID, sourceIP: a.sourceIP, limiter: a.limiter,
 	}
-	if !t.recordConnection(connID, uuid, uid, tracked) {
+	if !t.recordConnection(&a, tracked) {
 		_ = tracked.Close()
 	}
-	if lim == nil {
+	if a.limiter == nil {
 		return &countedConn{tracked}
 	}
 	return tracked
@@ -258,50 +242,19 @@ func (t *ConnTracker) RoutedPacketConnection(
 	metadata adapter.InboundContext,
 	_ adapter.Rule, _ adapter.Outbound,
 ) N.PacketConn {
-	uuid := metadata.User
-	sourceIP := metadata.Source.Addr.String()
-
-	t.usersMu.RLock()
-	if t.loginUUID != nil {
-		uuid = t.loginUUID[uuid]
-	}
-	uid := t.uuidMap[uuid]
-	us := t.users[uid]
-	managed := metadata.User != "" && t.managedTag != "" && metadata.Inbound == t.managedTag
-	stale := managed && us == nil
-	t.usersMu.RUnlock()
-	if stale {
+	a, ok := t.admit(&metadata)
+	if !ok {
 		_ = conn.Close()
 		return conn
 	}
-
-	if !t.registerConn(us, uid, uuid, sourceIP, managed) {
-		nlog.Core().Debug("singbox: device limit exceeded", "userID", uid, "ip", sourceIP)
-		conn.Close()
-		return conn
-	}
-
-	connID := t.nextID()
-
-	var lim *rate.Limiter
-	if slf := t.speedLimitFunc.Load(); slf != nil {
-		lim = (*slf)(uuid)
-	}
-
 	tracked := &trackedPacketConn{
-		PacketConn: conn,
-		tracker:    t,
-		us:         us,
-		userID:     uid,
-		connID:     connID,
-		sourceIP:   sourceIP,
-		limiter:    lim,
-		ctx:        ctx,
+		PacketConn: conn, tracker: t, ctx: ctx,
+		us: a.us, connID: a.connID, sourceIP: a.sourceIP, limiter: a.limiter,
 	}
-	if !t.recordConnection(connID, uuid, uid, tracked) {
+	if !t.recordConnection(&a, tracked) {
 		_ = tracked.Close()
 	}
-	if lim == nil {
+	if a.limiter == nil {
 		return &countedPacketConn{tracked}
 	}
 	return tracked
@@ -313,7 +266,8 @@ func (t *ConnTracker) registerConn(us *userStats, uid int, uuid, ip string, mana
 		return true
 	}
 	var limit int
-	if policy := t.userPolicy.Load(); managed && policy != nil {
+	policy := t.userPolicy.Load()
+	if managed && policy != nil {
 		var allowed bool
 		limit, allowed = policy.DeviceLimit(uid, uuid)
 		if !allowed {
@@ -323,13 +277,17 @@ func (t *ConnTracker) registerConn(us *userStats, uid int, uuid, ip string, mana
 		limit, _ = (*get)(uuid)
 	}
 	us.mu.Lock()
-	defer us.mu.Unlock()
-	if t.checkDeviceGate(us, uid, ip, limit) {
-		return false
+	rejected := t.checkDeviceGate(us, uid, ip, limit)
+	if !rejected {
+		us.connCount++
+		us.ips[ip]++
 	}
-	us.connCount++
-	us.ips[ip]++
-	return true
+	us.mu.Unlock()
+	if rejected {
+		policy.NoteDeviceLimitRejection()
+		nlog.Core().Debug("singbox: device limit exceeded", "userID", uid, "ip", ip)
+	}
+	return !rejected
 }
 
 // Caller holds the user's lock across admission and registration.
@@ -446,13 +404,13 @@ func (t *ConnTracker) GetUserTraffic() (traffic map[int][2]int64, aliveIPs map[i
 	return
 }
 
-func (t *ConnTracker) recordConnection(id, uuid string, uid int, c io.Closer) bool {
+func (t *ConnTracker) recordConnection(a *connectionAdmission, c io.Closer) bool {
 	t.usersMu.Lock()
 	defer t.usersMu.Unlock()
-	if uid != 0 && t.uuidMap[uuid] != uid {
+	if a.uid != 0 && t.uuidMap[a.uuid] != a.uid {
 		return false
 	}
-	t.connMap[id] = ownedConnection{uuid, c}
+	t.connMap[a.connID] = ownedConnection{a.uuid, c}
 	return true
 }
 
@@ -612,7 +570,6 @@ type trackedConn struct {
 	writeMu  sync.Mutex // keep chunks of concurrent limited writes together
 	tracker  *ConnTracker
 	us       *userStats // per-user stats (upload/download atomics + IP tracking)
-	userID   int        // user ID for device tracking
 	connID   string
 	sourceIP string
 	limiter  *rate.Limiter
@@ -689,7 +646,6 @@ type trackedPacketConn struct {
 	N.PacketConn
 	tracker  *ConnTracker
 	us       *userStats
-	userID   int
 	connID   string
 	sourceIP string
 	limiter  *rate.Limiter

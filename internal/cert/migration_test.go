@@ -79,6 +79,28 @@ func TestStaticACMEUpgradeThroughReconfigure(t *testing.T) {
 				t.Fatal(err)
 			}
 			m.Commit()
+
+			// PEM is loaded before CertMagic caches the migrated certificate.
+			// Wait for the cache before tearing down temporary storage.
+			var cache *certmagic.Cache
+			m.mu.Lock()
+			if rt := m.activeACME; rt != nil {
+				cache = rt.cache
+			}
+			m.mu.Unlock()
+			if cache == nil {
+				t.Fatal("ACME cache missing after commit")
+			}
+			ticker := time.NewTicker(time.Millisecond)
+			defer ticker.Stop()
+			for len(cache.AllMatchingCertificates(domain)) == 0 {
+				select {
+				case <-ctx.Done():
+					t.Fatalf("ACME certificate %s did not reach managed cache: %v", domain, ctx.Err())
+				case <-ticker.C:
+				}
+			}
+
 			if !bytes.Equal(m.TLSCert().CertPEM, cert) {
 				t.Fatal("ACME certificate fingerprint changed on upgrade")
 			}

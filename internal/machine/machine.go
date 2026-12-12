@@ -5,7 +5,6 @@ package machine
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -71,6 +70,7 @@ type Orchestrator struct {
 	generation    uint64
 	stopPending   bool
 	wsConnected   bool
+	discovered    atomic.Bool
 	initialized   bool
 
 	pullInterval time.Duration
@@ -93,6 +93,31 @@ func New(cfg *config.Config) *Orchestrator {
 		kernels:       make(map[int]config.KernelConfig),
 		discoveryWake: make(chan struct{}, 1),
 	}
+}
+
+// BindingRuntime returns only complete, locally observed child selections.
+func (o *Orchestrator) BindingRuntime() (config.MachineRuntime, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !o.discovered.Load() {
+		return config.MachineRuntime{}, false
+	}
+	o.eventsMu.RLock()
+	defer o.eventsMu.RUnlock()
+	result := config.MachineRuntime{DefaultKernel: o.cfg.Kernel.Type, Children: make(map[int]string, len(o.nodes))}
+	for id, child := range o.nodes {
+		k, ok := o.kernels[id]
+		if !ok {
+			return config.MachineRuntime{}, false
+		}
+		select {
+		case <-child.done:
+			return config.MachineRuntime{}, false
+		default:
+			result.Children[id] = k.Type
+		}
+	}
+	return result, true
 }
 
 // Run is the main loop. It blocks until ctx is cancelled.
@@ -378,6 +403,7 @@ func (o *Orchestrator) stopNode(nodeID int) {
 }
 
 func (o *Orchestrator) stopChildren() {
+	o.discovered.Store(false)
 	o.mu.Lock()
 	handles := make(map[int]*nodeHandle, len(o.nodes))
 	for id, h := range o.nodes {
@@ -442,6 +468,8 @@ func (o *Orchestrator) rediscover(ctx context.Context) {
 		o.nextWSAttempt = time.Now().Add(interval)
 		o.tryStartWS(ctx, generation)
 	}
+	o.discovered.Store(false)
+	defer o.discovered.Store(true)
 	if len(nodesResp.Nodes) == 0 {
 		o.stopChildren()
 		return
@@ -541,7 +569,7 @@ func (o *Orchestrator) tryStartWS(ctx context.Context, generation uint64) {
 				o.onWSStatus(status)
 			}
 		},
-		nil, // per-node status is sent via machineNodePush
+		nil, // Child services include status in their HTTP reports.
 	)
 
 	wsCtx, wsCancel := context.WithCancel(ctx)
@@ -725,15 +753,5 @@ func (p *machineNodePush) SendDeviceReport(devices map[int][]string) {
 	if ws == nil {
 		return
 	}
-	payload := map[string]interface{}{
-		"node_id": p.nodeID,
-	}
-	// Flatten into the standard format with node_id wrapper.
-	strDevices := make(map[string][]string, len(devices))
-	for uid, ips := range devices {
-		strDevices[fmt.Sprintf("%d", uid)] = ips
-	}
-	payload["devices"] = strDevices
-	data, _ := json.Marshal(payload)
-	ws.SendRaw(panel.WSEventReportDevices, data)
+	ws.SendMachineDeviceReport(p.nodeID, devices)
 }

@@ -22,7 +22,7 @@ type SpeedTracker struct {
 
 	// Fast-path: when no users have a speed limit, GetLimiter returns nil
 	// immediately without any map lookup.
-	hasLimits atomic.Bool
+	limitedUsers atomic.Int64
 
 	// Optional callback for logging
 	logFunc SpeedTrackerLogCallback
@@ -44,7 +44,6 @@ func (t *SpeedTracker) SetLogCallback(f SpeedTrackerLogCallback) {
 
 // UpdateBuckets updates the UUID→userID mapping and syncs existing limiters.
 func (t *SpeedTracker) UpdateBuckets() {
-
 	t.mu.Lock()
 	t.limiter.mu.RLock()
 	uuids := make(map[string]int, len(t.limiter.users))
@@ -77,7 +76,7 @@ func (t *SpeedTracker) UpdateBuckets() {
 	}
 	t.limiter.mu.RUnlock()
 	t.uuidMap = uuids
-	t.hasLimits.Store(active > 0)
+	t.limitedUsers.Store(int64(active))
 	t.mu.Unlock()
 
 	if t.logFunc != nil {
@@ -89,7 +88,7 @@ func (t *SpeedTracker) UpdateBuckets() {
 // no active rate applies. Bucket handles survive temporary unlimited settings.
 // Thread-safe.
 func (t *SpeedTracker) GetLimiter(user string) *rate.Limiter {
-	if !t.hasLimits.Load() {
+	if !t.HasLimits() {
 		return nil
 	}
 	t.mu.RLock()
@@ -103,18 +102,10 @@ func (t *SpeedTracker) GetLimiter(user string) *rate.Limiter {
 
 // HasLimits returns true if any user currently has a speed limit configured.
 func (t *SpeedTracker) HasLimits() bool {
-	return t.hasLimits.Load()
+	return t.limitedUsers.Load() > 0
 }
 
 // LimitedUserCount returns the number of users with active speed limits.
 func (t *SpeedTracker) LimitedUserCount() int {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	count := 0
-	for _, bucket := range t.buckets {
-		if bucket.Limit() != rate.Inf {
-			count++
-		}
-	}
-	return count
+	return int(t.limitedUsers.Load())
 }

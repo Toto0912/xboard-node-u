@@ -12,6 +12,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -137,7 +138,7 @@ func NewManager(cfg config.CertConfig) *Manager {
 }
 
 func (m *Manager) rememberFileSources(cfg config.CertConfig) {
-	if resolveModeFor(cfg) == "file" {
+	if cfg.EffectiveMode() == "file" {
 		for _, path := range []string{cfg.CertFile, cfg.KeyFile} {
 			if path != "" {
 				m.fileSources[filepath.Clean(path)] = struct{}{}
@@ -179,7 +180,7 @@ func (m *Manager) storePEM(cert, key []byte) {
 }
 
 func (m *Manager) persistActivePEMLocked(cert, key []byte) {
-	if resolveModeFor(m.cfg) == "self" {
+	if m.cfg.EffectiveMode() == "self" {
 		m.persistSelfPEMLocked(cert, key)
 		return
 	}
@@ -258,7 +259,7 @@ func (m *Manager) Commit() {
 	}
 	if mat := m.mat.Load(); mat != nil && len(mat.certPEM) > 0 && len(mat.keyPEM) > 0 {
 		m.persistActivePEMLocked(mat.certPEM, mat.keyPEM)
-	} else if resolveModeFor(m.cfg) == "none" && m.ownedPersisted {
+	} else if m.cfg.EffectiveMode() == "none" && m.ownedPersisted {
 		m.removePersistedPEMLocked()
 	}
 	if tx != nil && tx.activeRenewed {
@@ -281,12 +282,8 @@ func (m *Manager) persistPEMLocked(cert, key []byte) {
 	}
 	certPath := filepath.Join(dir, "cert.pem")
 	keyPath := filepath.Join(dir, "key.pem")
-	if err := atomicWriteFile(certPath, cert, 0o644); err != nil {
-		nlog.Core().Warn("cert: failed to persist cert", "path", certPath, "error", err)
-		return
-	}
-	if err := atomicWriteFile(keyPath, key, 0o600); err != nil {
-		nlog.Core().Warn("cert: failed to persist key", "path", keyPath, "error", err)
+	if err := writePair(certPath, keyPath, cert, key); err != nil {
+		nlog.Core().Warn("cert: failed to persist pair", "dir", dir, "error", err)
 		return
 	}
 	m.ownedPersisted = true
@@ -294,13 +291,56 @@ func (m *Manager) persistPEMLocked(cert, key []byte) {
 	m.ownedKeyDigest = sha256.Sum256(key)
 }
 
-// atomicWriteFile writes data to a temp file and renames, preventing partial reads.
-func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
+// Stage both halves before publishing either. Keep the previous certificate
+// until the key rename succeeds so ordinary I/O failures are reversible.
+func writePair(certPath, keyPath string, cert, key []byte) error {
+	if err := validateKeyPair(cert, key); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	stage := func(path string, data []byte, perm os.FileMode) (string, error) {
+		f, err := os.CreateTemp(filepath.Dir(path), ".pem-*")
+		if err != nil {
+			return "", err
+		}
+		if err = f.Chmod(perm); err == nil {
+			_, err = f.Write(data)
+		}
+		err = errors.Join(err, f.Close())
+		if err != nil {
+			os.Remove(f.Name())
+			return "", err
+		}
+		return f.Name(), nil
+	}
+	c, err := stage(certPath, cert, 0644)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(c)
+	k, err := stage(keyPath, key, 0600)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(k)
+	backup := c + ".old"
+	if err = os.Link(certPath, backup); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	hadOld := err == nil
+	if err = os.Rename(c, certPath); err != nil {
+		os.Remove(backup)
+		return err
+	}
+	if err = os.Rename(k, keyPath); err != nil {
+		if hadOld {
+			return errors.Join(err, os.Rename(backup, certPath))
+		}
+		return errors.Join(err, os.Remove(certPath))
+	}
+	if hadOld {
+		return os.Remove(backup)
+	}
+	return nil
 }
 
 func (m *Manager) loadPersistedFrom(certName, keyName string, markOwned bool) bool {
@@ -403,7 +443,7 @@ func (m *Manager) Reconfigure(ctx context.Context, newCfg config.CertConfig) (bo
 	oldTLS := m.TLSCert()
 	m.tx = &certTransaction{oldCfg: m.cfg, oldMat: m.mat.Load(), oldRuntime: m.activeACME}
 	if m.activeACME != nil {
-		newMode := resolveModeFor(newCfg)
+		newMode := newCfg.EffectiveMode()
 		if (newMode != "http" && newMode != "dns") || acmeFingerprint(newCfg) != m.activeACME.fingerprint {
 			m.activeACME = nil
 			m.syncACMEFields()
@@ -472,7 +512,7 @@ func acmeFingerprint(cfg config.CertConfig) string {
 	}
 	sort.Strings(keys)
 	var b strings.Builder
-	b.WriteString(strings.ToLower(strings.TrimSpace(cfg.CertMode)))
+	b.WriteString(cfg.NormalizedMode())
 	b.WriteByte('|')
 	b.WriteString(strings.TrimSpace(cfg.Domain))
 	b.WriteByte('|')
@@ -491,44 +531,8 @@ func acmeFingerprint(cfg config.CertConfig) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// resolveModeFor mirrors (*Manager).resolveMode() for an arbitrary cfg, used
-// by Reconfigure to decide tear-down without mutating manager state.
-func resolveModeFor(cfg config.CertConfig) string {
-	mode := strings.ToLower(strings.TrimSpace(cfg.CertMode))
-	if mode != "" {
-		return mode
-	}
-	if cfg.AutoTLS {
-		return "http"
-	}
-	if cfg.CertContent != "" && cfg.KeyContent != "" {
-		return "content"
-	}
-	if cfg.CertFile != "" && cfg.KeyFile != "" {
-		return "file"
-	}
-	return "none"
-}
-
-// resolveMode returns the effective cert mode, handling backward compat for auto_tls.
 func (m *Manager) resolveMode() string {
-	mode := strings.ToLower(strings.TrimSpace(m.cfg.CertMode))
-	if mode != "" {
-		return mode
-	}
-	// Backward compat: auto_tls: true → "http"
-	if m.cfg.AutoTLS {
-		return "http"
-	}
-	// Inline PEM content provided → "content"
-	if m.cfg.CertContent != "" && m.cfg.KeyContent != "" {
-		return "content"
-	}
-	// If cert/key file paths are provided → "file"
-	if m.cfg.CertFile != "" && m.cfg.KeyFile != "" {
-		return "file"
-	}
-	return "none"
+	return m.cfg.EffectiveMode()
 }
 
 func (m *Manager) HasCert() bool {
@@ -655,14 +659,19 @@ func (m *Manager) Stop() {
 // PreviewMaterial reads static certificates without changing the manager or its
 // on-disk copies. Automatic modes acquire material during normal startup.
 func PreviewMaterial(cfg config.CertConfig) (material kernel.TLSCert, configured bool, err error) {
-	switch mode := resolveModeFor(cfg); mode {
+	switch mode := cfg.EffectiveMode(); mode {
 	case "none":
 		return material, false, nil
 	case "self":
 		return material, true, nil
 	case "http", "dns":
-		if cfg.Domain == "" {
+		if strings.TrimSpace(cfg.Domain) == "" {
 			return material, false, fmt.Errorf("cert.domain is required for ACME modes")
+		}
+		if mode == "dns" {
+			if _, err := buildDNSProvider(strings.TrimSpace(cfg.DNSProvider), cfg.DNSEnv); err != nil {
+				return material, false, err
+			}
 		}
 		return material, true, nil
 	case "file":
@@ -681,13 +690,16 @@ func PreviewMaterial(cfg config.CertConfig) (material kernel.TLSCert, configured
 }
 
 func readKeyPair(certFile, keyFile string) (material kernel.TLSCert, err error) {
-	if material.CertPEM, err = os.ReadFile(certFile); err != nil {
+	if material.CertPEM, err = config.ReadRegularFile(certFile); err != nil {
 		return material, fmt.Errorf("cert file: %w", err)
 	}
-	if material.KeyPEM, err = os.ReadFile(keyFile); err != nil {
+	if material.KeyPEM, err = config.ReadRegularFile(keyFile); err != nil {
 		return material, fmt.Errorf("key file: %w", err)
 	}
-	return material, validateKeyPair(material.CertPEM, material.KeyPEM)
+	if err := validateKeyPair(material.CertPEM, material.KeyPEM); err != nil {
+		return material, fmt.Errorf("cert_file %q and key_file %q: %w", certFile, keyFile, err)
+	}
+	return material, nil
 }
 
 func (m *Manager) startFile() error {
@@ -930,6 +942,11 @@ func (m *Manager) newDNSProvider() (certmagic.DNSProvider, error) {
 	name := strings.TrimSpace(m.cfg.DNSProvider)
 	env := m.cfg.DNSEnv
 	m.mu.Unlock()
+	return buildDNSProvider(name, env)
+}
+
+// Provider constructors validate local fields only. No ACME solver is started.
+func buildDNSProvider(name string, env map[string]string) (certmagic.DNSProvider, error) {
 	if name == "" {
 		return nil, fmt.Errorf("dns_provider is required for cert_mode=dns")
 	}

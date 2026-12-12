@@ -215,3 +215,32 @@ func TestVLESSUDPRealNodeAccountsAsymmetricReplies(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+func TestAdmissionRevokedBeforeRegistration(t *testing.T) {
+	for _, network := range []string{"tcp", "udp"} {
+		t.Run(network, func(t *testing.T) {
+			tr := NewConnTracker(0)
+			tr.SetUserMap(map[string]int{"fixture": 1})
+			// Revoke after reserving an IP but before the wrapper is registered.
+			tr.userPolicy.Store(&kernel.UserPolicy{OnDeviceLimitRejected: func() { t.Error("revocation counted as device rejection") }})
+			tr.SetSpeedLimitFunc(func(string) *rate.Limiter {
+				tr.SetUserMap(nil)
+				return nil
+			})
+			md := testInboundContext("fixture", "127.0.0.1")
+			var c io.Closer
+			if network == "tcp" {
+				c = tr.RoutedConnection(t.Context(), &testConn{}, md, nil, nil)
+			} else {
+				c = tr.RoutedPacketConnection(t.Context(), bufio.NewPacketConn(udpLoopback(t)), md, nil, nil)
+			}
+			for i := 0; i < 2; i++ {
+				_, ips, count := tr.GetUserTraffic()
+				if count != 0 || len(ips[1]) != 0 || len(tr.connMap) != 0 {
+					t.Fatalf("admission leaked: count=%d IPs=%v owners=%d", count, ips, len(tr.connMap))
+				}
+				_ = c.Close()
+			}
+		})
+	}
+}

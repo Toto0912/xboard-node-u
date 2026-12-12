@@ -238,7 +238,7 @@ render_files() {
 # SS 独立节点（sing-box）。将密码替换为自己的强密码。
 kernel:
   type: singbox
-  config_dir: /var/lib/xboard-node/standalone-ss
+  config_dir: /etc/xboard-node/data/standalone-ss
   log_level: warn
 standalone:
   enabled: true
@@ -291,6 +291,10 @@ description="Xboard node backend"
 supervisor="supervise-daemon"
 command="/etc/xboard-node/openrc-launch.sh"
 directory="/etc/xboard-node"
+extra_commands="${extra_commands:-} xbctl_workdir"
+xbctl_workdir() {
+    printf '%s\n' "${directory:-/}"
+}
 pidfile="/run/${RC_SVCNAME}.pid"
 output_log="/var/log/xboard-node/node.log"
 error_log="/var/log/xboard-node/error.log"
@@ -521,6 +525,7 @@ install_or_upgrade() {
         cat "$TMP/config-error" >&2
         die '节点配置无效，未更换文件'
     fi
+    cat "$TMP/config-error" >&2
     if [ "$EXPECT_EMPTY" = 1 ] && [ "$deployment" != empty ]; then die '当前仍有绑定，已中止升级'; fi
     snapshot
     MUTATING=1
@@ -620,7 +625,6 @@ main() {
             rc-service xboard-node status
             node_pid >/dev/null || die 'OpenRC 存活，但节点程序未运行'
             return ;;
-        start|stop|restart) rc-service xboard-node "$ACTION"; return ;;
         logs) tail -n 80 -F /var/log/xboard-node/node.log /var/log/xboard-node/error.log; return ;;
     esac
     mkdir "$LOCK" 2>/dev/null || die "已有安装/升级任务，或残留锁目录：$LOCK"
@@ -628,7 +632,7 @@ main() {
     trap 'finish $?' 0
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    case "$ACTION" in install|upgrade) install_or_upgrade ;; uninstall) uninstall ;; esac
+    case "$ACTION" in start|stop|restart) rc-service xboard-node "$ACTION" ;; install|upgrade) install_or_upgrade ;; uninstall) uninstall ;; esac
 }
 
 main "$@"

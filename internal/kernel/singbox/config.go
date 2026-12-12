@@ -76,7 +76,7 @@ func buildWithCustom(kcfg config.KernelConfig, nc *model.NodeSpec, users []model
 	// Merge panel routes and static config routes
 	customRoute, _ := custom["route"].(M)
 	customTags := ruleSetTags(kernel.MergeAppendList(nil, customRoute["rule_set"]))
-	routeCfg := buildRoutes(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute), customTags)
+	routeCfg := buildRoutes(nc.Routes, nc.CustomRouteRules, kernel.MergeRouteList(nc.CustomRoutes, kcfg.CustomRoute), customTags)
 	cfg["route"] = routeCfg
 
 	mergeCustomSingbox(cfg, custom)
@@ -160,13 +160,6 @@ func outboundConfigToSingbox(oc model.OutboundConfig) M {
 		m["detour"] = oc.ProxyTag
 	}
 	return m
-}
-
-func mergeRouteList(a, b []map[string]any) []map[string]any {
-	res := make([]map[string]any, 0, len(a)+len(b))
-	res = append(res, a...)
-	res = append(res, b...)
-	return res
 }
 
 type geoRuleSetEntry struct {
@@ -365,13 +358,13 @@ func compilePanelRouteRule(pr model.RouteRule, collector *geoRuleSetCollector) [
 	var compiled []M
 	if len(domains) > 0 {
 		compiled = append(compiled, M{
-			"domain_suffix": copyStrings(domains),
+			"domain_suffix": slices.Clone(domains),
 			"outbound":      outbound,
 		})
 	}
 	if len(cidrs) > 0 {
 		compiled = append(compiled, M{
-			"ip_cidr":  copyStrings(cidrs),
+			"ip_cidr":  slices.Clone(cidrs),
 			"outbound": outbound,
 		})
 	}
@@ -380,7 +373,7 @@ func compilePanelRouteRule(pr model.RouteRule, collector *geoRuleSetCollector) [
 	}
 	if len(ruleSetTags) > 0 {
 		compiled = append(compiled, M{
-			"rule_set": copyStrings(ruleSetTags),
+			"rule_set": slices.Clone(ruleSetTags),
 			"outbound": outbound,
 		})
 	}
@@ -398,24 +391,24 @@ func compileCustomRouteRule(rule model.CustomRouteRule) []M {
 		return nil
 	}
 
-	outbound := singboxOutboundForAction(rule.Action)
+	outbound := rule.Action.OutboundTag()
 	var compiled []M
 
 	if len(rule.Match.Domains) > 0 {
 		compiled = append(compiled, M{
-			"domain":   copyStrings(rule.Match.Domains),
+			"domain":   slices.Clone(rule.Match.Domains),
 			"outbound": outbound,
 		})
 	}
 	if len(rule.Match.DomainSuffixes) > 0 {
 		compiled = append(compiled, M{
-			"domain_suffix": copyStrings(rule.Match.DomainSuffixes),
+			"domain_suffix": slices.Clone(rule.Match.DomainSuffixes),
 			"outbound":      outbound,
 		})
 	}
 	if len(rule.Match.IPCIDRs) > 0 {
 		compiled = append(compiled, M{
-			"ip_cidr":  copyStrings(rule.Match.IPCIDRs),
+			"ip_cidr":  slices.Clone(rule.Match.IPCIDRs),
 			"outbound": outbound,
 		})
 	}
@@ -434,13 +427,13 @@ func compileCustomRouteRule(rule model.CustomRouteRule) []M {
 	}
 	if len(rule.Match.Networks) > 0 {
 		compiled = append(compiled, M{
-			"network":  copyStrings(rule.Match.Networks),
+			"network":  slices.Clone(rule.Match.Networks),
 			"outbound": outbound,
 		})
 	}
 	if len(rule.Match.SourceCIDRs) > 0 {
 		compiled = append(compiled, M{
-			"source_ip_cidr": copyStrings(rule.Match.SourceCIDRs),
+			"source_ip_cidr": slices.Clone(rule.Match.SourceCIDRs),
 			"outbound":       outbound,
 		})
 	}
@@ -460,20 +453,6 @@ func compileCustomRouteRule(rule model.CustomRouteRule) []M {
 	return compiled
 }
 
-func singboxOutboundForAction(action model.RouteAction) string {
-	switch action.Type {
-	case "direct":
-		return "direct"
-	case "route":
-		if action.Target != "" {
-			return action.Target
-		}
-		return "block"
-	default:
-		return "block"
-	}
-}
-
 func splitPorts(values []string) ([]int, []string) {
 	var ports []int
 	var ranges []string
@@ -491,15 +470,6 @@ func splitPorts(values []string) ([]int, []string) {
 		}
 	}
 	return ports, ranges
-}
-
-func copyStrings(src []string) []string {
-	if len(src) == 0 {
-		return nil
-	}
-	out := make([]string, len(src))
-	copy(out, src)
-	return out
 }
 
 func mergeCustomSingbox(cfg, custom M) {
@@ -748,7 +718,6 @@ func buildVMess(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
 	base["users"] = userList
 
 	applyTransport(base, nc)
-	applyProxyProtocol(base, nc)
 	applyMultiplex(base, nc)
 
 	if nc.TLS == 1 {
@@ -781,7 +750,6 @@ func buildVLESS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
 	base["users"] = userList
 
 	applyTransport(base, nc)
-	applyProxyProtocol(base, nc)
 	applyMultiplex(base, nc)
 
 	if nc.TLS == 1 {
@@ -809,7 +777,6 @@ func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.T
 	base["users"] = userList
 
 	applyTransport(base, nc)
-	applyProxyProtocol(base, nc)
 	applyMultiplex(base, nc)
 
 	if nc.TLS == 1 {
@@ -997,7 +964,6 @@ func buildHTTP(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLS
 	}
 	base["users"] = userList
 
-	applyProxyProtocol(base, nc)
 	if nc.TLS == 1 {
 		if tls := buildTLSConfig(nc, tc); tls != nil {
 			base["tls"] = tls
@@ -1172,13 +1138,6 @@ func applyMultiplex(base M, nc *model.NodeSpec) {
 	}
 
 	base["multiplex"] = mux
-}
-
-func applyProxyProtocol(base M, nc *model.NodeSpec) {
-	// if !nc.GetProxyProtocol() {
-	// 	return
-	// }
-	// base["proxy_protocol"] = true
 }
 
 // extractECHInbound extracts ECH config for sing-box server (inbound).

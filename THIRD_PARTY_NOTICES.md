@@ -5,10 +5,10 @@
 | 组件 | 来源及固定版本 | 许可证记录 |
 | --- | --- | --- |
 | Xboard-Node | https://github.com/cedar2025/Xboard-Node ，开发起点 dev 提交 `0a29338` | 原项目 README 声明 MPL-2.0；根目录 `LICENSE` 补充标准文本，保留原代码作者归属 |
-| sing-box | https://github.com/SagerNet/sing-box ，v1.14.7，`36c518d82febfc36a2ce65ab5557ab14948e9afa` | GPLv3-or-later，及上游对名称/关联声明的附加文字；原样保存在 `licenses/sing-box-LICENSE.txt` |
+| sing-box | https://github.com/SagerNet/sing-box ，v1.14.9，`45705f2fd5aaece9b64ee55802b5ec04e658c6a0` | GPLv3-or-later，及上游对名称/关联声明的附加文字；原样保存在 `licenses/sing-box-LICENSE.txt` |
 | Xray-core | https://github.com/XTLS/Xray-core ，v26.11.9，`676eaf66f8f05d4d558ee7a74b4736623d3feeb9` | MPL-2.0，见 `licenses/Xray-core-MPL-2.0.txt` |
 | sing-vmess | https://github.com/SagerNet/sing-vmess ，`f97239c0f17eb5f86b032be7631c423fd543227b` | GPLv3-or-later，见 `licenses/sing-vmess-LICENSE.txt` |
-| sing-quic | https://github.com/SagerNet/sing-quic ，`ffca1ff8aeb0dd69d056e7dafd71dd6f1948bc02` | GPLv3-or-later，见 `licenses/sing-quic-LICENSE.txt` |
+| sing-quic | https://github.com/SagerNet/sing-quic ，`a512d1004402f29e00a07249077335253adf1445` | GPLv3-or-later，见 `licenses/sing-quic-LICENSE.txt` |
 
 内核定制补丁来自原节点使用的 fork 功能，并针对上述版本迁移。补丁不替代组件原有许可证或作者声明。
 GPLv3 标准全文位于 `licenses/GPL-3.0.txt`，来源为 https://www.gnu.org/licenses/gpl-3.0.txt 。

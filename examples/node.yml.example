@@ -5,7 +5,7 @@ panel:
   node_id: 1
 kernel:
   type: singbox # Change to xray to use Xray-core.
-  config_dir: ./data/node
+  config_dir: /etc/xboard-node/data/node
 log:
   level: info
 health_port: 0

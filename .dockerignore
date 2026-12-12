@@ -16,3 +16,6 @@ config.yml
 .env.*
 *.p12
 *.log
+
+vendor
+go.work*

@@ -1,11 +1,43 @@
 package limiter
 
 import (
-	"sort"
+	"slices"
+	"sync"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/model"
 )
+
+func TestDeviceLimitEvents(t *testing.T) {
+	l := New()
+	check := func(want uint64) {
+		t.Helper()
+		if got := l.SnapshotMetrics().DeviceLimitEvents; got != want {
+			t.Fatalf("events = %d, want %d", got, want)
+		}
+	}
+	check(0)
+	l.RecordDeviceLimitRejection()
+	check(1)
+	l.RecordDeviceLimitRejection()
+	check(2)
+	check(2)
+	l.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "u", DeviceLimit: 1}})
+	check(2)
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			for range 100 {
+				l.RecordDeviceLimitRejection()
+			}
+		})
+	}
+	wg.Wait()
+	check(3202)
+	if New().SnapshotMetrics().DeviceLimitEvents != 0 {
+		t.Fatal("counter shared between services")
+	}
+}
 
 func TestNew(t *testing.T) {
 	l := New()
@@ -15,82 +47,37 @@ func TestNew(t *testing.T) {
 }
 
 func TestUpdateUsers(t *testing.T) {
+	a := model.UserSpec{ID: 1, UUID: "a", DeviceLimit: 1, SpeedLimit: 8}
+	b := model.UserSpec{ID: 2, UUID: "b", DeviceLimit: 2, SpeedLimit: 2}
+	c := model.UserSpec{ID: 3, UUID: "c", DeviceLimit: 3, SpeedLimit: 3}
 	l := New()
-	users := []model.UserSpec{
-		{ID: 1, UUID: "u1", SpeedLimit: 3, DeviceLimit: 2},
-		{ID: 2, UUID: "u2", SpeedLimit: 0, DeviceLimit: 0},
-	}
-	removed := l.UpdateUsers(users)
-
-	if len(removed) != 0 {
-		t.Errorf("first update should have no removed users, got %v", removed)
-	}
-}
-
-func TestUpdateUsers_DetectsRemoved(t *testing.T) {
-	l := New()
-	l.UpdateUsers([]model.UserSpec{
-		{ID: 1, UUID: "u1"},
-		{ID: 2, UUID: "u2"},
-		{ID: 3, UUID: "u3"},
-	})
-
-	// Remove user 2
-	removed := l.UpdateUsers([]model.UserSpec{
-		{ID: 1, UUID: "u1"},
-		{ID: 3, UUID: "u3"},
-	})
-
-	if len(removed) != 1 || removed[0] != 2 {
-		t.Errorf("expected removed=[2], got %v", removed)
-	}
-}
-
-func TestUpdateUsers_DetectsMultipleRemoved(t *testing.T) {
-	l := New()
-	l.UpdateUsers([]model.UserSpec{
-		{ID: 1, UUID: "u1"},
-		{ID: 2, UUID: "u2"},
-		{ID: 3, UUID: "u3"},
-	})
-
-	// Remove users 1 and 3
-	removed := l.UpdateUsers([]model.UserSpec{
-		{ID: 2, UUID: "u2"},
-	})
-
-	sort.Ints(removed)
-	if len(removed) != 2 || removed[0] != 1 || removed[1] != 3 {
-		t.Errorf("expected removed=[1,3], got %v", removed)
-	}
-}
-
-func TestUpdateUsers_NoRemovals(t *testing.T) {
-	l := New()
-	l.UpdateUsers([]model.UserSpec{
-		{ID: 1, UUID: "u1"},
-	})
-
-	// Add user, keep existing
-	removed := l.UpdateUsers([]model.UserSpec{
-		{ID: 1, UUID: "u1"},
-		{ID: 2, UUID: "u2"},
-	})
-
-	if len(removed) != 0 {
-		t.Errorf("expected no removals, got %v", removed)
-	}
-}
-
-func TestUpdateUsers_ReplacesAll(t *testing.T) {
-	l := New()
-	l.UpdateUsers([]model.UserSpec{{ID: 1, DeviceLimit: 1}})
-
-	// Replace with different users
-	removed := l.UpdateUsers([]model.UserSpec{{ID: 2, DeviceLimit: 1}})
-
-	if len(removed) != 1 || removed[0] != 1 {
-		t.Errorf("expected removed=[1], got %v", removed)
+	st := NewSpeedTracker(l)
+	for _, tc := range []struct {
+		name  string
+		users []model.UserSpec
+	}{
+		{"first", []model.UserSpec{a}},
+		{"add", []model.UserSpec{a, b, c}},
+		{"remove one", []model.UserSpec{a, c}},
+		{"replace all", []model.UserSpec{b}},
+		{"restore", []model.UserSpec{a, b, c}},
+		{"remove multiple", []model.UserSpec{c}},
+		{"empty", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l.UpdateUsers(tc.users)
+			st.UpdateBuckets()
+			if st.LimitedUserCount() != len(tc.users) || st.HasLimits() != (len(tc.users) != 0) {
+				t.Fatalf("wrong active count: %d", st.LimitedUserCount())
+			}
+			for _, u := range []model.UserSpec{a, b, c} {
+				want := slices.Contains(tc.users, u)
+				limit, ok := l.GetDeviceLimitByUUID(u.UUID)
+				if ok != want || (ok && limit != u.DeviceLimit) || (st.GetLimiter(u.UUID) != nil) != want {
+					t.Errorf("stale device or speed limit for %q, present=%v", u.UUID, want)
+				}
+			}
+		})
 	}
 }
 

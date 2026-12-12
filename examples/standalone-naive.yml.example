@@ -1,0 +1,27 @@
+# Naive 独立节点（sing-box）。替换域名、证书路径和用户凭据。
+# 客户端连接 naive.example.com:8443，SNI 使用证书域名。
+kernel:
+  type: singbox
+  config_dir: /etc/xboard-node/data/standalone-naive
+  log_level: warn
+cert:
+  cert_mode: file
+  cert_file: /etc/xboard-node/certs/fullchain.pem
+  key_file: /etc/xboard-node/certs/privkey.pem
+standalone:
+  enabled: true
+  node:
+    protocol: naive
+    listen_ip: "0.0.0.0"
+    server_port: 8443
+    tls: 1
+    tls_settings:
+      server_name: "naive.example.com"
+  users:
+    # 客户端使用 HTTPS 代理，用户名填下方 id 的十进制文本（本例为 1），密码填 uuid。
+    - id: 1
+      uuid: "REPLACE_WITH_YOUR_NAIVE_PASSWORD"
+log:
+  level: info
+  output: stdout
+health_port: 0

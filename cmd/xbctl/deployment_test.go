@@ -43,6 +43,7 @@ func TestDeploymentHealthUsesRuntimeLayoutAndCredentials(t *testing.T) {
 		bad          bool
 	}{
 		{"empty", "instances: []\n", -1, false},
+		{"empty-with-saved-port", "health_port: 3311\ninstances: []\n", -1, false},
 		{"disabled", "instances:\n" + first + "    health_port: 0\n" + second, 0, false},
 		{"missing-port", "instances:\n" + first + second, 0, false},
 		{"custom", "instances:\n" + first + "    health_port: 3311\n" + second, 3311, false},

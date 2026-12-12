@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -288,7 +289,7 @@ standalone:
 kernel:
   type: xray
 cert:
-  cert_mode: none
+  cert_mode: self
 `)
 	cfg, err := Load(path)
 	if err != nil {
@@ -326,7 +327,6 @@ kernel:
 		t.Fatal("expected error for standalone mode without users")
 	}
 }
-
 
 func TestLoadRoot_LegacyConfigNormalizesToSingleInstance(t *testing.T) {
 	path := writeTemp(t, `
@@ -623,5 +623,36 @@ func TestValidateRejectsDuplicateNodeCertDir(t *testing.T) {
 	cfg.setDefaultsFrom(base)
 	if err := cfg.validate(); err == nil {
 		t.Fatal("expected validate() to reject duplicate node CertDir")
+	}
+}
+
+func TestStandaloneMultiInstanceIDs(t *testing.T) {
+	const entry = `  - id: %q
+    standalone:
+      enabled: true
+      node: {protocol: shadowsocks, server_port: %d}
+      users: [{id: 1, uuid: test-password}]
+`
+	load := func(second string) (*RootConfig, error) {
+		return LoadRoot(writeTemp(t, "instances:\n"+fmt.Sprintf(entry, "ss-a", 8388)+fmt.Sprintf(entry, second, 8389)))
+	}
+	root, err := load("ss-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	instances, err := root.NormalizeInstances()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(instances) != 2 || instances[0].InstanceID != "ss-a" || instances[1].InstanceID != "ss-b" {
+		t.Fatal("standalone IDs were not preserved")
+	}
+	if err := ValidateStartupLayout(instances); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{"ss-a": "duplicate instance id", "../outside": "invalid standalone instance id"} {
+		if _, err := load(id); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("id %q: got %v, want %q", id, err, want)
+		}
 	}
 }

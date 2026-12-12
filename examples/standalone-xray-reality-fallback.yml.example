@@ -2,7 +2,7 @@
 # dest 是 HTTPS 伪装目标；fallbacks 接收通过 Reality 握手后的解密数据，两者互不覆盖。
 kernel:
   type: xray
-  config_dir: /var/lib/xboard-node/standalone-xray-reality-fallback
+  config_dir: /etc/xboard-node/data/standalone-xray-reality-fallback
   log_level: warn
 standalone:
   enabled: true

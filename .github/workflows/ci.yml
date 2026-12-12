@@ -42,6 +42,8 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - uses: docker/setup-qemu-action@v4
+        if: matrix.arch == 'arm64'
       - name: Build
         env:
           VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.sha }}
@@ -52,6 +54,9 @@ jobs:
           else
             make build-linux-arm64
           fi
+          ./xboard-node-linux-${{ matrix.arch }} -v > version.txt
+          sh scripts/check-version.sh "$VERSION" version.txt
+          rm version.txt
       - uses: actions/upload-artifact@v7
         with:
           name: linux-${{ matrix.arch }}
@@ -112,8 +117,10 @@ jobs:
         run: |
           src=$(mktemp -d "$RUNNER_TEMP/node-source.XXXXXX")
           tar -xzf dist/source-with-kernels.tar.gz -C "$src"
-          make -C "$src" build-prepared
-          "$src/xboard-node" -v
+          test -z "$(find "$src" -name .git -print -quit)"
+          make -C "$src" build-prepared VERSION="$GITHUB_REF_NAME"
+          "$src/xboard-node" -v > "$src/version.txt"
+          sh scripts/check-version.sh "$GITHUB_REF_NAME" "$src/version.txt"
           test -x "$src/xbctl"
       - name: Select release notes
         id: notes
@@ -163,6 +170,13 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
+      - name: Run both image architectures before publishing
+        run: |
+          for arch in amd64 arm64; do
+            docker buildx build --load --platform linux/$arch --build-arg VERSION="$GITHUB_REF_NAME" --build-arg COMMIT="$GITHUB_SHA" -t "node-check:$arch" .
+            docker run --rm --platform linux/$arch "node-check:$arch" -v > "$RUNNER_TEMP/version.txt"
+            sh scripts/check-version.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP/version.txt"
+          done
       - uses: docker/build-push-action@v7
         with:
           context: .

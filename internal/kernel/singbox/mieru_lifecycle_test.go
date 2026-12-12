@@ -124,9 +124,22 @@ func TestMieruBindsSelectedAddressAndRestarts(t *testing.T) {
 				}
 				total += int64(n)
 			}
-			traffic, _, _, err := server.GetUserTraffic(ctx)
-			if err != nil || traffic[user.ID] != [2]int64{total, total} {
-				t.Fatalf("traffic %v, expected %d each way, err=%v", traffic, total, err)
+			// The last loopback reply can arrive before the packet copy's
+			// post-write counter callback runs.
+			deadline := time.Now().Add(time.Second)
+			for {
+				traffic, _, _, err := server.GetUserTraffic(ctx)
+				got := traffic[user.ID]
+				if err != nil || got[0] > total || got[1] > total {
+					t.Fatalf("traffic %v, expected %d each way, err=%v", traffic, total, err)
+				}
+				if got == [2]int64{total, total} {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("traffic %v, expected %d each way", traffic, total)
+				}
+				time.Sleep(time.Millisecond)
 			}
 			pc.Close()
 			if err := client.Close(); err != nil {

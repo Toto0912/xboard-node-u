@@ -507,23 +507,21 @@ func configNodeID(raw json.RawMessage) (int, bool) {
 
 // SendDeviceReport sends local device snapshot to panel via WS.
 func (w *WSClient) SendDeviceReport(devices map[int][]string) {
-	w.SendDeviceReportForNode(0, devices)
+	w.sendDeviceReport(devices)
 }
 
-// SendDeviceReportForNode sends a device report tagged with a specific node_id.
-// nodeID == 0 omits the field (legacy single-node mode).
-func (w *WSClient) SendDeviceReportForNode(nodeID int, devices map[int][]string) {
+// SendMachineDeviceReport always includes the node ID and an object for devices.
+func (w *WSClient) SendMachineDeviceReport(nodeID int, devices map[int][]string) {
+	if devices == nil {
+		devices = map[int][]string{}
+	}
+	w.sendDeviceReport(map[string]any{"node_id": nodeID, "devices": devices})
+}
+
+func (w *WSClient) sendDeviceReport(payload any) {
 	if !w.connected.Load() {
 		return
 	}
-
-	var payload interface{}
-	if nodeID > 0 {
-		payload = map[string]interface{}{"node_id": nodeID, "devices": devices}
-	} else {
-		payload = devices
-	}
-
 	d, err := json.Marshal(payload)
 	if err != nil {
 		return
@@ -541,49 +539,9 @@ func (w *WSClient) SendDeviceReportForNode(nodeID int, devices map[int][]string)
 	}
 }
 
-// SendNodeStatus sends a node.status event with the given node_id (machine mode).
-func (w *WSClient) SendNodeStatus(nodeID int, stats map[string]interface{}) {
-	if !w.connected.Load() || stats == nil {
-		return
-	}
-	if nodeID > 0 {
-		stats["node_id"] = nodeID
-	}
-	data, _ := json.Marshal(stats)
-	msg := wsMessage{
-		Event:     "node.status",
-		Data:      data,
-		Timestamp: time.Now().Unix(),
-	}
-	select {
-	case w.sendQueue() <- msg:
-	default:
-		nlog.Core().Warn("ws write channel full, skipping node status")
-	}
-}
-
-// SendRaw sends a raw message to the panel via WebSocket.
 func (w *WSClient) sendQueue() chan<- wsMessage {
 	if ch := w.writeCh.Load(); ch != nil {
 		return *ch
 	}
 	return nil
-}
-
-func (w *WSClient) SendRaw(event string, data json.RawMessage) {
-	if !w.connected.Load() {
-		return
-	}
-
-	msg := wsMessage{
-		Event:     event,
-		Data:      data,
-		Timestamp: time.Now().Unix(),
-	}
-
-	select {
-	case w.sendQueue() <- msg:
-	default:
-		nlog.Core().Warn("ws write channel full, skipping raw message", "event", event)
-	}
 }

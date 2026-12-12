@@ -1,7 +1,7 @@
 package model
 
 func OutboundSupportMatrix() map[string]KernelOutboundSupport {
-	return map[string]KernelOutboundSupport{
+	matrix := map[string]KernelOutboundSupport{
 		"xray": {
 			Protocols: []string{
 				"direct", "freedom", "block", "blackhole", "dns", "loopback", "hysteria", "masque",
@@ -32,7 +32,6 @@ func OutboundSupportMatrix() map[string]KernelOutboundSupport {
 				"tuic",
 				"hysteria2",
 				"anytls",
-				"naive",
 				"mieru",
 			},
 			Features: []string{
@@ -43,6 +42,12 @@ func OutboundSupportMatrix() map[string]KernelOutboundSupport {
 			},
 		},
 	}
+	if HasNaiveOutbound {
+		support := matrix["singbox"]
+		support.Protocols = append(support.Protocols, "naive")
+		matrix["singbox"] = support
+	}
+	return matrix
 }
 
 type KernelOutboundSupport struct {

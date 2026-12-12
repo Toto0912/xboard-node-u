@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -256,6 +257,7 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 		portHopping:  porthopping.New(cfg.Kernel.ConfigDir),
 		tracker:      tracker.New(),
 		limiter:      l,
+		userPolicy:   kernel.UserPolicy{OnDeviceLimitRejected: l.RecordDeviceLimitRejection},
 		speedTracker: st,
 		cert:         certMgr,
 		baseCertCfg:  cloneCertConfig(cfg.Cert),
@@ -458,7 +460,7 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	if _, err := s.applyRemoteOverrides(ctx, bootstrap.Config); err != nil {
 		return err
 	}
-	if err := validateTLSRequirements(bootstrap.Config, s.cert.TLSCert(), cfgKernelType(s.cfg)); err != nil {
+	if err := validateTLSRequirements(bootstrap.Config, s.cert.TLSCert()); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -791,7 +793,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 			s.restoreCertOverrideRollback(prevCertCfg, prevLogLevel, prevPanelCertOverride)
 			return
 		}
-		if err := validateTLSRequirements(event.Config, s.cert.TLSCert(), cfgKernelType(s.cfg)); err != nil {
+		if err := validateTLSRequirements(event.Config, s.cert.TLSCert()); err != nil {
 			s.holdConfigGrants()
 			nlog.Core().Warn("ws post-override TLS validation failed, keeping existing config", "error", err)
 			s.restoreCertOverrideRollback(prevCertCfg, prevLogLevel, prevPanelCertOverride)
@@ -1036,7 +1038,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 				s.restoreCertOverrideRollback(prevCertCfg, prevLogLevel, prevPanelCertOverride)
 				result.config = nil
 				configOK = false
-			} else if err := validateTLSRequirements(result.config, s.cert.TLSCert(), cfgKernelType(s.cfg)); err != nil {
+			} else if err := validateTLSRequirements(result.config, s.cert.TLSCert()); err != nil {
 				nlog.Core().Warn("post-override TLS validation failed, keeping existing config", "error", err)
 				s.restoreCertOverrideRollback(prevCertCfg, prevLogLevel, prevPanelCertOverride)
 				result.config = nil
@@ -1323,7 +1325,7 @@ func (s *Service) rememberUsers(users []model.UserSpec, hash string) {
 // startKernel starts (or restarts) the kernel with the given config/users and
 // records the successfully applied state. Returns false on error.
 func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
-	return s.applyKernel(nc, users, false)
+	return s.applyKernelWithTLS(nc, users, false, s.cert.TLSCert()).applied
 }
 
 func (s *Service) stopKernel() {
@@ -1349,10 +1351,6 @@ func (s *Service) stopKernelInstance() {
 		s.tracker.Process(traffic, nil, 0)
 	}
 	s.tracker.ClearActivity()
-}
-
-func (s *Service) applyKernel(nc *model.NodeSpec, users []model.UserSpec, reload bool) bool {
-	return s.applyKernelWithTLS(nc, users, reload, s.cert.TLSCert()).applied
 }
 
 func isHysteria2(nc *model.NodeSpec) bool {
@@ -1460,18 +1458,6 @@ func (s *Service) applyKernelWithTLS(nc *model.NodeSpec, users []model.UserSpec,
 	return result
 }
 
-// ensureRunning starts the kernel if it is not running and there are users +
-// config available. Returns true if the kernel is running afterwards.
-func (s *Service) ensureRunning() bool {
-	if s.kernel.IsRunning() {
-		return true
-	}
-	if users := s.safeUsersForRestart(); len(users) > 0 && s.lastConfig != nil {
-		return s.startKernel(s.lastConfig, users)
-	}
-	return false
-}
-
 // ─── User update entry points ───────────────────────────────────────────────
 
 // applyUserUpdate replaces the full user set and hot-swaps the kernel.
@@ -1524,7 +1510,7 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 }
 
 // Do not let a kernel implementation restore its own stale per-user cache
-// after a partial hot update. Only applyKernel's pruned snapshot can roll back.
+// after a partial hot update. Only applyKernelWithTLS's pruned snapshot can roll back.
 func (s *Service) invalidRoster(users []model.UserSpec) bool {
 	v, ok := s.kernel.(interface {
 		ValidateRoster(*model.NodeSpec, []model.UserSpec) error
@@ -2002,10 +1988,11 @@ func (s *Service) buildMetrics(status monitor.Status, running bool) map[string]i
 		"load15": status.Load15,
 	}
 
-	// Speed Limiter metrics
+	// Use one count for both versions of the speed metrics.
+	limited := s.speedTracker.LimitedUserCount()
 	m["speed_limiter"] = map[string]interface{}{
-		"has_limits":    s.speedTracker.HasLimits(),
-		"limited_users": s.speedTracker.LimitedUserCount(),
+		"has_limits":    limited > 0,
+		"limited_users": limited,
 	}
 
 	// GC metrics.
@@ -2036,7 +2023,7 @@ func (s *Service) buildMetrics(status monitor.Status, running bool) map[string]i
 	lm := s.limiter.SnapshotMetrics()
 	m["limits"] = map[string]interface{}{
 		"device_limit_events": lm.DeviceLimitEvents,
-		"speed_limited_users": s.speedTracker.LimitedUserCount(),
+		"speed_limited_users": limited,
 	}
 
 	return m
@@ -2080,8 +2067,8 @@ func computeUserHash(users []model.UserSpec) string {
 
 // ─── Device management ──────────────────────────────────────────────────
 
-// sendDeviceBatch reports local device snapshot to panel via WS.
-func (s *Service) sendDeviceBatch() {
+// reportDevices sends the local device snapshot to the panel via WS.
+func (s *Service) reportDevices() {
 	if s.wsClient == nil || !s.wsClient.IsConnected() {
 		return
 	}
@@ -2092,18 +2079,35 @@ func (s *Service) sendDeviceBatch() {
 	nlog.Core().Debug("device snapshot sent", "users", len(devices))
 }
 
-// reportDevices periodically reports device snapshot to panel.
-func (s *Service) reportDevices() {
-	s.sendDeviceBatch()
-}
-
 // ─── Runtime validation ─────────────────────────────────────────────────
+
+// ValidateStandaloneFields checks the same descriptor and protocol list used at startup.
+func ValidateStandaloneFields(cfg config.KernelConfig, node *config.StandaloneNodeConfig, custom map[string]any, certConfigured bool) error {
+	c := &config.Config{Kernel: cfg, Standalone: &config.StandaloneConfig{Enabled: true, Node: *node}}
+	spec, err := model.ValidateStandaloneSnapshot(c, custom)
+	if err != nil {
+		return err
+	}
+	var supported []string
+	if cfg.Type == "xray" {
+		supported = xray.New(cfg).Protocols()
+	} else {
+		supported = singbox.New(cfg).Protocols()
+	}
+	if err := validateCandidateFields(c, supported, spec); err != nil {
+		return err
+	}
+	if err := node.ValidateTLSMode(certConfigured); err != nil {
+		return err
+	}
+	return checkTLSRequirements(spec, certConfigured)
+}
 
 func validateNodeRuntime(cfg *config.Config, kcfgSupported []string, spec *model.NodeSpec, tls kernel.TLSCert) error {
 	if err := validateCandidateFields(cfg, kcfgSupported, spec); err != nil {
 		return err
 	}
-	return validateTLSRequirements(spec, tls, cfgKernelType(cfg))
+	return validateTLSRequirements(spec, tls)
 }
 
 // Certificate requirements are checked after preparing the candidate certificate.
@@ -2111,11 +2115,11 @@ func validateCandidateFields(cfg *config.Config, kcfgSupported []string, spec *m
 	if spec == nil {
 		return fmt.Errorf("node spec is nil")
 	}
-	if !containsString(kcfgSupported, spec.Protocol) {
+	if !slices.Contains(kcfgSupported, spec.Protocol) {
 		return fmt.Errorf("protocol %q is not supported by kernel %q", spec.Protocol, cfg.Kernel.Type)
 	}
 	if spec.TLS == 2 {
-		if err := validateRealityRequirements(spec, cfgKernelType(cfg)); err != nil {
+		if err := validateRealityRequirements(spec); err != nil {
 			return err
 		}
 	}
@@ -2132,7 +2136,11 @@ func validateCandidateFields(cfg *config.Config, kcfgSupported []string, spec *m
 	return nil
 }
 
-func validateTLSRequirements(spec *model.NodeSpec, tls kernel.TLSCert, kernelType string) error {
+func validateTLSRequirements(spec *model.NodeSpec, tls kernel.TLSCert) error {
+	return checkTLSRequirements(spec, hasUsableTLSConfig(spec, tls))
+}
+
+func checkTLSRequirements(spec *model.NodeSpec, configured bool) error {
 	needsCert := false
 	switch spec.Protocol {
 	case "hysteria", "hysteria2", "tuic", "anytls":
@@ -2142,11 +2150,11 @@ func validateTLSRequirements(spec *model.NodeSpec, tls kernel.TLSCert, kernelTyp
 			needsCert = true
 		}
 	}
-	if needsCert && !hasUsableTLSConfig(spec, tls) {
+	if needsCert && !configured {
 		return fmt.Errorf("protocol %q requires TLS certificate files", spec.Protocol)
 	}
 	if spec.TLS == 2 {
-		if err := validateRealityRequirements(spec, kernelType); err != nil {
+		if err := validateRealityRequirements(spec); err != nil {
 			return err
 		}
 	}
@@ -2195,7 +2203,7 @@ func validateRuntimeCertConfig(spec *model.NodeSpec) error {
 	return nil
 }
 
-func validateRealityRequirements(spec *model.NodeSpec, _ string) error {
+func validateRealityRequirements(spec *model.NodeSpec) error {
 	if spec.TLSSettings == nil {
 		return fmt.Errorf("reality tls requires tls_settings")
 	}
@@ -2218,20 +2226,7 @@ func cfgKernelType(cfg *config.Config) string {
 	return strings.ToLower(strings.TrimSpace(cfg.Kernel.Type))
 }
 
-func containsString(items []string, target string) bool {
-	for _, item := range items {
-		if item == target {
-			return true
-		}
-	}
-	return false
-}
-
 func stringValue(v any) string {
-	switch value := v.(type) {
-	case string:
-		return value
-	default:
-		return ""
-	}
+	value, _ := v.(string)
+	return value
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"math"
@@ -35,7 +36,15 @@ func main() {
 	showVersion := flag.Bool("v", false, "show version")
 	cleanupRedirects := flag.Bool("cleanup-port-hopping", false, "clean port redirects owned by stopped xboard-node processes")
 	requireStopped := flag.Bool("require-stopped", false, "with cleanup-port-hopping, refuse uninstall while an owner is running")
+	checkFiles := flag.Bool("check-local-files", false, "validate binding file settings from standard input and exit")
 	flag.Parse()
+	if *checkFiles {
+		if err := checkLocalFiles(os.Stdin); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *cleanupRedirects {
 		cleanup := porthopping.CleanupStale
 		if *requireStopped {
@@ -71,6 +80,9 @@ func main() {
 		return
 	}
 	config.InitLogger(instances[0].Log)
+	if notice := rootCfg.HealthPortNotice(); notice != "" {
+		nlog.Core().Warn(notice)
+	}
 	if err := porthopping.CleanupStale(); err != nil {
 		nlog.Core().Warn("could not recover stale HY2 redirects", "error", err)
 	}
@@ -83,6 +95,19 @@ func main() {
 
 // runWithReload restarts all node services when the config file changes.
 func runWithReload(initialRoot *config.RootConfig, configPath string) {
+	type machineIdentity struct {
+		panel string
+		id    int
+	}
+	identity := func(c *config.Config) machineIdentity {
+		return machineIdentity{config.PanelIdentity(c.Panel.URL), c.Machine.MachineID}
+	}
+	type activeMachine struct {
+		runtimeKey     string
+		needsInventory bool
+		orch           *machine.Orchestrator
+	}
+	var machines sync.Map
 	var healthSrv *http.Server
 	var healthPort int
 	switchHealth := func(port int) error {
@@ -104,6 +129,22 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
+			if r.Header.Get(config.BindingInventoryHeader) == "1" {
+				peer, _, _ := net.SplitHostPort(r.RemoteAddr)
+				local, _ := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
+				if net.ParseIP(peer).IsLoopback() && local != nil && local.IP.IsLoopback() {
+					inventory := make(map[string]config.MachineRuntime)
+					machines.Range(func(key, value any) bool {
+						m := value.(activeMachine)
+						if snapshot, ok := m.orch.BindingRuntime(); ok {
+							inventory[m.runtimeKey] = snapshot
+						}
+						return true
+					})
+					_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "machines": inventory})
+					return
+				}
+			}
 			w.WriteHeader(http.StatusOK)
 			w.Write([]byte(`{"status":"ok"}`))
 		})
@@ -129,7 +170,7 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 	if len(initialInstances) == 0 {
 		return
 	}
-	if err := switchHealth(initialInstances[0].HealthPort); err != nil {
+	if err := switchHealth(initialRoot.ProcessHealthPort()); err != nil {
 		nlog.Core().Error("failed to open initial health listener", "error", err)
 		os.Exit(1)
 	}
@@ -170,32 +211,84 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 		root       *config.RootConfig
 		healthPort int
 	}
+	reloadCh := make(chan reloadCandidate, 1)
+
+	watcher, err := config.WatchConfigRoot(processCtx, configPath, func(newCfg *config.RootConfig) {
+		candidate, err := newCfg.NormalizeInstances()
+		if err == nil {
+			inventory := map[string]config.MachineRuntime{}
+			deadline, cancel := context.WithTimeout(processCtx, 2*time.Second)
+			defer cancel()
+			for _, inst := range candidate {
+				if !inst.IsMachineMode() {
+					continue
+				}
+				key := inst.MachineRuntimeKey()
+				value, exists := machines.Load(identity(inst))
+				if !exists {
+					continue
+				}
+				active := value.(activeMachine)
+				for {
+					if snapshot, ok := active.orch.BindingRuntime(); ok {
+						inventory[key] = snapshot
+						break
+					}
+					if !active.needsInventory && !config.NeedsMachineRuntime(inst) {
+						break
+					}
+					select {
+					case <-deadline.Done():
+						err = fmt.Errorf("machine %s inventory incomplete; save again after discovery", inst.InstanceID)
+					case <-time.After(150 * time.Millisecond):
+						continue
+					}
+					break
+				}
+				if err != nil {
+					break
+				}
+			}
+			if err == nil {
+				err = config.ValidateRuntimeLayoutAt(candidate, ".", inventory)
+			}
+			if err == nil {
+				var settings []config.LocalFileSettings
+				settings, err = config.BuildLocalSettings(candidate, ".", inventory)
+				if err == nil {
+					err = validateLocalSettings(settings)
+				}
+			}
+		}
+		if err != nil {
+			nlog.Core().Warn("invalid reload layout, keeping running services", "error", err)
+			return
+		}
+		port := 0
+		if len(candidate) > 0 {
+			port = newCfg.ProcessHealthPort()
+			if notice := newCfg.HealthPortNotice(); notice != "" {
+				nlog.Core().Warn(notice)
+			}
+		}
+		select {
+		case <-reloadCh:
+		default:
+		}
+		select {
+		case reloadCh <- reloadCandidate{newCfg, port}:
+		case <-processCtx.Done():
+		}
+	})
+	if err != nil {
+		nlog.Core().Warn("config watcher unavailable, hot-reload disabled", "error", err)
+	}
+
+	if watcher != nil {
+		defer watcher.Stop()
+	}
 	for root := initialRoot; processCtx.Err() == nil; {
 		ctx, cancel := context.WithCancel(processCtx)
-		reloadCh := make(chan reloadCandidate, 1)
-
-		watcher, err := config.WatchConfigRoot(ctx, configPath, func(newCfg *config.RootConfig) {
-			candidate, err := newCfg.NormalizeInstances()
-			if err == nil {
-				err = config.ValidateStartupLayout(candidate)
-			}
-			if err != nil {
-				nlog.Core().Warn("invalid reload layout, keeping running services", "error", err)
-				return
-			}
-			port := 0
-			if len(candidate) > 0 {
-				port = candidate[0].HealthPort
-			}
-			select {
-			case reloadCh <- reloadCandidate{newCfg, port}:
-			default:
-			}
-		})
-		if err != nil {
-			nlog.Core().Warn("config watcher unavailable, hot-reload disabled", "error", err)
-		}
-
 		instances, err := root.NormalizeInstances()
 		if err != nil {
 			nlog.Core().Error("failed to normalize config", "error", err)
@@ -224,6 +317,9 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 				if instanceCfg.IsMachineMode() {
 					nlog.Core().Info("starting machine instance", "instance", instanceCfg.InstanceID, "machine_id", instanceCfg.Machine.MachineID, "panel_url", instanceCfg.Panel.URL)
 					orch := machine.New(instanceCfg)
+					key := identity(instanceCfg)
+					machines.Store(key, activeMachine{instanceCfg.MachineRuntimeKey(), config.NeedsMachineRuntime(instanceCfg), orch})
+					defer machines.Delete(key)
 					if err := orch.Run(ctx); err != nil {
 						nlog.Core().Error("machine instance exited with error", "instance", instanceCfg.InstanceID, "error", err)
 						stopWithError(err)
@@ -274,14 +370,20 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 				nlog.Core().Info("config changed, restarting all services...")
 				cancel()
 				<-doneCh
+				select {
+				case latest := <-reloadCh:
+					if err := switchHealth(latest.healthPort); err == nil {
+						newRoot = latest.root
+					} else {
+						nlog.Core().Warn("invalid reload health listener", "error", err)
+					}
+				default:
+				}
 			case <-doneCh:
 			}
 			break waitForChange
 		}
 		cancel()
-		if watcher != nil {
-			watcher.Stop()
-		}
 
 		if processCtx.Err() != nil {
 			nlog.Core().Info("stopped")
@@ -319,16 +421,21 @@ func listenHealth(address string) (net.Listener, error) {
 	return lc.Listen(context.Background(), "tcp", address)
 }
 
-// applyRuntimeConfig wires up Go runtime memory limits from the config file.
-// Both settings can also be overridden by environment variables (GOMEMLIMIT /
-// GOGC) — the env vars take precedence because Go's runtime reads them before
-// we can call these functions, but we set them here for completeness and so
-// the values are logged.
+// Explicit YAML overrides runtime environment defaults until the override is removed.
+var originalGC *int
+var originalLimit *int64
+
 func applyRuntimeConfig(rt config.RuntimeConfig) {
 	// GOGC
 	if rt.GoGCPercent > 0 {
 		prev := debug.SetGCPercent(rt.GoGCPercent)
+		if originalGC == nil {
+			originalGC = &prev
+		}
 		nlog.Core().Info("runtime: GOGC set", "gogc", rt.GoGCPercent, "prev", prev)
+	} else if originalGC != nil {
+		debug.SetGCPercent(*originalGC)
+		originalGC = nil
 	}
 
 	// GOMEMLIMIT — parse human-readable size string (e.g. "30MiB")
@@ -338,12 +445,18 @@ func applyRuntimeConfig(rt config.RuntimeConfig) {
 			nlog.Core().Warn("runtime: invalid gomemlimit, ignoring", "value", rt.GoMemLimit, "error", err)
 		} else {
 			prev := debug.SetMemoryLimit(limit)
+			if originalLimit == nil {
+				originalLimit = &prev
+			}
 			nlog.Core().Info("runtime: GOMEMLIMIT set",
 				"limit", rt.GoMemLimit,
 				"bytes", limit,
 				"prev_bytes", prev,
 			)
 		}
+	} else if originalLimit != nil {
+		debug.SetMemoryLimit(*originalLimit)
+		originalLimit = nil
 	}
 }
 

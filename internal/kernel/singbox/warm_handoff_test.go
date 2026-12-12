@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -81,8 +82,19 @@ func newWarmFixture(t *testing.T) *warmFixture {
 	f.box = New(config.KernelConfig{ConfigDir: f.dir, CustomConfig: filepath.Join(f.dir, "custom.json"), LogLevel: "error"})
 	t.Cleanup(func() { f.box.Stop() })
 	f.config("", nil, nil)
-	if err := f.box.Start(f.node, testUsers, kernel.TLSCert{}); err != nil {
-		t.Fatal(err)
+	// Only retry the setup bind. Never replay a handoff or a failed assertion.
+	for attempt := 1; ; attempt++ {
+		err := f.box.Start(f.node, testUsers, kernel.TLSCert{})
+		if err == nil {
+			break
+		}
+		if attempt >= 3 || !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatal(err)
+		}
+		t.Logf("setup bind on 127.0.0.1:%d failed (%v), allocating another port", f.node.ServerPort, err)
+		f.box.Stop()
+		f.node.ServerPort = freeTestPort(t)
+		f.box = New(config.KernelConfig{ConfigDir: f.dir, CustomConfig: filepath.Join(f.dir, "custom.json"), LogLevel: "error"})
 	}
 	return f
 }
@@ -333,4 +345,46 @@ func TestWarmRuleHandoff(t *testing.T) {
 		}
 		f.check("full.example", "updated.example", "initial.example")
 	})
+}
+
+func TestLocalRuleSetWatcherAfterHandoff(t *testing.T) {
+	f := newWarmFixture(t)
+	f.confirm(warmBody("remote.example"), "v1", "remote.example")
+	path := filepath.Join(f.dir, "local.json")
+	write := func(domain string) {
+		t.Helper()
+		tmp := path + ".new"
+		if err := os.WriteFile(tmp, []byte(warmBody(domain)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("first.example")
+	f.primary = M{"type": "local", "format": "source", "tag": "primary", "path": path}
+	f.config("local.example", nil, nil)
+	if err := f.reload(f.node); err != nil {
+		t.Fatal(err)
+	}
+	f.check("local.example", "first.example", "remote.example")
+
+	// A local-only generation must not start a remote timer with an empty queue.
+	u := f.box.box.Router().(*nativeRoute.Router).CurrentRuleSetUpdater()
+	if u == nil {
+		t.Fatal("missing local rule-set updater")
+	}
+	u.Pause()
+	u.Start()
+	write("second.example")
+	f.waitFor("second.example")
+	f.check("local.example", "second.example", "first.example")
+
+	f.config("edited.example", nil, nil)
+	if err := f.reload(f.node); err != nil {
+		t.Fatal(err)
+	}
+	write("third.example")
+	f.waitFor("third.example")
+	f.check("edited.example", "third.example", "second.example")
 }

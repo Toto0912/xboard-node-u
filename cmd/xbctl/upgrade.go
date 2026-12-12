@@ -193,13 +193,17 @@ func observeSystemdStart(window, interval time.Duration, read func() (string, er
 // Require the installed service itself to survive restart even when another
 // process responds on the configured address. HealthPort zero disables HTTP.
 func observeInstalledStart(port int) error {
-	if err := observeSystemdStart(6*time.Second, 500*time.Millisecond, serviceStartIdentity); err != nil {
+	return observeNodeStart(port, serviceStartIdentity)
+}
+
+func observeNodeStart(port int, readIdentity func() (string, error)) error {
+	if err := observeSystemdStart(6*time.Second, 500*time.Millisecond, readIdentity); err != nil {
 		return err
 	}
 	if port <= 0 {
 		return nil
 	}
-	identity, err := serviceStartIdentity()
+	identity, err := readIdentity()
 	if err != nil {
 		return err
 	}
@@ -212,7 +216,7 @@ func observeInstalledStart(port int) error {
 			resp.Body.Close()
 			healthy = resp.StatusCode == http.StatusOK
 		}
-		state, err := serviceStartIdentity()
+		state, err := readIdentity()
 		if err != nil {
 			return err
 		}

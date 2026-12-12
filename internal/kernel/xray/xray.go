@@ -774,7 +774,19 @@ func PreflightConfig(cfg config.KernelConfig, spec *model.NodeSpec, users []mode
 var parseMu sync.Mutex
 
 func parseConfig(ctx context.Context, cfg config.KernelConfig, spec *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert, preview bool) (*xrayCore.Config, error) {
-	built := buildConfig(cfg, spec, users, tls)
+	return parseBuiltConfig(ctx, cfg, spec, buildConfig(cfg, spec, users, tls), preview)
+}
+
+// CheckCustomConfig validates the native merged configuration without starting
+// an inbound or downloading missing GEO assets.
+func CheckCustomConfig(cfg config.KernelConfig, custom M) error {
+	spec := &model.NodeSpec{Protocol: "socks", ServerPort: 1}
+	built := buildWithCustom(cfg, spec, nil, kernel.TLSCert{}, custom)
+	_, err := parseBuiltConfig(context.Background(), cfg, spec, built, true)
+	return err
+}
+
+func parseBuiltConfig(ctx context.Context, cfg config.KernelConfig, spec *model.NodeSpec, built M, preview bool) (*xrayCore.Config, error) {
 	routing, _ := built["routing"].(M)
 	rules, _ := routing["rules"].([]M)
 	var needIP, needSite bool

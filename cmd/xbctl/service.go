@@ -56,6 +56,17 @@ func controlService(action string, rest ...string) error {
 	if err != nil {
 		return err
 	}
+	switch action {
+	case "start", "stop", "restart":
+		if os.Geteuid() != 0 {
+			return runCommand("sudo", append([]string{defaultCLIPath, "service", action}, rest...)...)
+		}
+		unlock, err := lockBindingDeployment(manager)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	return dispatchService(manager, action, rest, privilegedCommand)
 }
 
@@ -129,18 +140,18 @@ func openRCLogArgs(rest []string) ([]string, error) {
 	return append(args, "/var/log/xboard-node/node.log", "/var/log/xboard-node/error.log"), nil
 }
 
-func supervisedNodeRunning(procRoot, pidPath, binary string) bool {
+func supervisedNodePID(procRoot, pidPath, binary string) string {
 	data, err := os.ReadFile(pidPath)
 	if err != nil {
-		return false
+		return ""
 	}
 	pid := strings.TrimSpace(string(data))
 	if n, err := strconv.Atoi(pid); err != nil || n <= 0 {
-		return false
+		return ""
 	}
 	children, err := os.ReadFile(filepath.Join(procRoot, pid, "task", pid, "children"))
 	if err != nil {
-		return false
+		return ""
 	}
 	for _, child := range strings.Fields(string(children)) {
 		if n, err := strconv.Atoi(child); err != nil || n <= 0 {
@@ -148,14 +159,14 @@ func supervisedNodeRunning(procRoot, pidPath, binary string) bool {
 		}
 		path, err := os.Readlink(filepath.Join(procRoot, child, "exe"))
 		if err == nil && path == binary {
-			return true
+			return child
 		}
 	}
-	return false
+	return ""
 }
 
 func openRCNodeRunning() bool {
-	return supervisedNodeRunning("/proc", "/run/xboard-node.pid", defaultBinaryPath)
+	return supervisedNodePID("/proc", "/run/xboard-node.pid", defaultBinaryPath) != ""
 }
 
 func serviceState() string {

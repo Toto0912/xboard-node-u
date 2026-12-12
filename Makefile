@@ -1,3 +1,8 @@
+# The lock describes go.mod replacements, independent of parent workspaces,
+# vendored copies, overlays and alternate module files.
+override export GOWORK := off
+override export GOFLAGS := -mod=readonly
+
 VERSION ?= $(shell cat VERSION 2>/dev/null || git describe --tags --always --dirty 2>/dev/null || echo dev)
 .DEFAULT_GOAL := build
 BUILD_TIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -5,27 +10,34 @@ REPOSITORY ?= $(GITHUB_REPOSITORY)
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.buildTime=$(BUILD_TIME) -X main.commit=$(shell git rev-parse --short HEAD 2>/dev/null || echo unknown) -X main.releaseRepository=$(REPOSITORY)
 BUILD_TAGS := with_quic with_utls with_wireguard with_clash_api
 
-.PHONY: prepare
+.PHONY: prepare verify-prepared
+verify-prepared:
+	go run ./scripts/verify-prepared
+
 prepare:
 	go run ./scripts/prepare-singbox.go
 	go run ./scripts/prepare-xray
 	go run ./scripts/prepare-transports
+	go run ./scripts/verify-prepared
 
 .PHONY: build build-prepared clean test docker install build-linux build-linux-arm64 build-all
 
 # Build for current platform
 build: prepare
 build build-prepared:
+	go run ./scripts/verify-prepared -packages "$(BUILD_TAGS)"
 	go build -ldflags "$(LDFLAGS)" -tags "$(BUILD_TAGS)" -o xboard-node ./cmd/xboard-node
 	go build -ldflags "$(LDFLAGS)" -o xbctl ./cmd/xbctl
 
 # Build for Linux amd64
 build-linux: prepare
+	go run ./scripts/verify-prepared -packages "$(BUILD_TAGS)" -os linux -arch amd64
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -tags "$(BUILD_TAGS)" -o xboard-node-linux-amd64 ./cmd/xboard-node
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o xbctl-linux-amd64 ./cmd/xbctl
 
 # Build for Linux arm64
 build-linux-arm64: prepare
+	go run ./scripts/verify-prepared -packages "$(BUILD_TAGS)" -os linux -arch arm64
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -tags "$(BUILD_TAGS)" -o xboard-node-linux-arm64 ./cmd/xboard-node
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -o xbctl-linux-arm64 ./cmd/xbctl
 
@@ -34,7 +46,9 @@ build-all: build-linux build-linux-arm64
 
 # Run tests
 test: prepare
+	go run ./scripts/verify-prepared -packages "$(BUILD_TAGS)"
 	go test -tags "$(BUILD_TAGS)" -v -race -count=1 ./internal/... ./cmd/... ./scripts/...
+	go test -mod=readonly -tags "$(BUILD_TAGS)" -v -race -count=2 -run '^(TestPreparedRuleSetKeepsConcurrentRefresh|TestRuleSetCacheReadsOlderRecords|TestPublishedCachePrecedesUpdater|TestConfirmedMemorySnapshot304AndRejectedResponses|TestLocalWatch.*)$$' github.com/sagernet/sing-box/experimental/cachefile github.com/sagernet/sing-box/route/rule
 
 # Clean build artifacts
 clean:
